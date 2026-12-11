@@ -1,0 +1,11 @@
+resources:
+  dashboards:
+    storage_po:
+      display_name: "Storage and PO health"
+      file_path: ../dashboards/storage_po.lvdash.json
+      warehouse_id: ${var.warehouse_id}
+      parent_path: ${var.dashboard_folder}
+      embed_credentials: ${var.embed_credentials}
+      permissions:
+        - level: CAN_RUN
+          group_name: ${var.viewer_group}

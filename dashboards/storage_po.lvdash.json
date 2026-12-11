@@ -1,0 +1,3401 @@
+{
+ "datasets": [
+  {
+   "name": "ds_storage_cat",
+   "displayName": "Storage by catalog, latest snapshot",
+   "queryLines": [
+    "WITH latest AS (\n",
+    "  SELECT max(snapshot_date) AS d FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 8) AND snapshot_date < current_date()\n",
+    ")\n",
+    "SELECT t.catalog_name,\n",
+    "  max(l.d) AS snapshot_date,\n",
+    "  count(*) AS tables,\n",
+    "  count(t.total_bytes) AS tables_measured,\n",
+    "  round(sum(t.active_bytes) / 1e12, 3) AS live_tb,\n",
+    "  CASE WHEN sum(count(t.total_bytes)) OVER () > 0\n",
+    "       THEN round(sum(coalesce(t.total_bytes, t.active_bytes)) / 1e12, 3) END AS total_tb,\n",
+    "  round(sum(CASE WHEN t.total_bytes IS NOT NULL THEN t.active_bytes END) / 1e12, 3) AS live_measured_tb,\n",
+    "  round(sum(CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END) / 1e12, 3) AS overhead_tb,\n",
+    "  round(try_divide(sum(CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END),\n",
+    "                   sum(CASE WHEN t.total_bytes IS NOT NULL THEN t.active_bytes END)), 3) AS overhead_vs_live,\n",
+    "  round(sum(t.time_travel_bytes) / 1e12, 3) AS time_travel_tb,\n",
+    "  round(sum(t.vacuumable_bytes) / 1e12, 3) AS vacuumable_tb,\n",
+    "  round(sum(CASE WHEN t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes END) / 1e12, 3) AS other_tb,\n",
+    "  CASE WHEN sum(count(t.total_bytes)) OVER () > 0 THEN sum(coalesce(t.total_bytes, t.active_bytes)) / 1e15 END AS total_pb,\n",
+    "  sum(t.active_bytes) / 1e15 AS live_pb,\n",
+    "  sum(t.time_travel_bytes) / 1e15 AS time_travel_pb,\n",
+    "  sum(t.vacuumable_bytes) / 1e15 AS vacuumable_pb,\n",
+    "  sum(CASE WHEN t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes END) / 1e15 AS other_pb\n",
+    "FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
+    "WHERE t.table_dropped_time IS NULL AND t.table_id NOT IN (SELECT table_id FROM system.storage.table_metrics_history WHERE clone_details.type = 'SHALLOW_CLONE' AND snapshot_date >= date_sub(current_date(), 120))\n",
+    "GROUP BY t.catalog_name\n",
+    "ORDER BY live_tb DESC\n"
+   ],
+   "columns": [
+    {
+     "displayName": "Overhead vs live",
+     "description": "Overhead divided by live data, for tables with full storage metrics",
+     "expression": "SUM(`overhead_tb`) / SUM(`live_measured_tb`)"
+    },
+    {
+     "displayName": "Tables with full storage metrics",
+     "description": "Share of tables with total, time travel and waiting on vacuum bytes",
+     "expression": "SUM(`tables_measured`) / SUM(`tables`)"
+    }
+   ]
+  },
+  {
+   "name": "ds_dropped",
+   "displayName": "Dropped tables still holding storage",
+   "queryLines": [
+    "WITH latest AS (\n",
+    "  SELECT max(snapshot_date) AS d FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 8) AND snapshot_date < current_date()\n",
+    ")\n",
+    "SELECT t.catalog_name, count(*) AS dropped_tables,\n",
+    "  round(sum(coalesce(t.total_bytes, t.active_bytes)) / 1e12, 3) AS dropped_tb,\n",
+    "  sum(coalesce(t.total_bytes, t.active_bytes)) / 1e15 AS dropped_pb\n",
+    "FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
+    "WHERE t.table_dropped_time IS NOT NULL AND t.table_id NOT IN (SELECT table_id FROM system.storage.table_metrics_history WHERE clone_details.type = 'SHALLOW_CLONE' AND snapshot_date >= date_sub(current_date(), 120))\n",
+    "GROUP BY t.catalog_name\n"
+   ]
+  },
+  {
+   "name": "ds_weekly",
+   "displayName": "Storage by type, weekly",
+   "queryLines": [
+    "WITH daily AS (\n",
+    "  SELECT snapshot_date,\n",
+    "    sum(active_bytes) AS a, sum(time_travel_bytes) AS tt, sum(vacuumable_bytes) AS v,\n",
+    "    sum(CASE WHEN total_bytes - active_bytes - time_travel_bytes - vacuumable_bytes < 0 THEN 0 ELSE total_bytes - active_bytes - time_travel_bytes - vacuumable_bytes END) AS o,\n",
+    "    count(total_bytes) / count(*) AS full_share,\n",
+    "    count(*) AS n, count(total_bytes) AS m\n",
+    "  FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 91) AND snapshot_date < current_date()\n",
+    "    AND table_dropped_time IS NULL AND table_id NOT IN (SELECT table_id FROM system.storage.table_metrics_history WHERE clone_details.type = 'SHALLOW_CLONE' AND snapshot_date >= date_sub(current_date(), 120))\n",
+    "  GROUP BY snapshot_date\n",
+    "),\n",
+    "kept AS (SELECT * FROM daily WHERE full_share >= 0.5 OR (SELECT max(full_share) FROM daily) < 0.5),\n",
+    "week_end AS (SELECT max(snapshot_date) AS d FROM kept GROUP BY date_trunc('WEEK', snapshot_date))\n",
+    "SELECT d.snapshot_date AS week_ending, s.storage_type, round(s.tb, 3) AS tb,\n",
+    "  CASE WHEN s.storage_type = 'Live' THEN d.n END AS tables,\n",
+    "  CASE WHEN s.storage_type = 'Live' THEN d.m END AS tables_full\n",
+    "FROM kept d JOIN week_end w ON d.snapshot_date = w.d\n",
+    "LATERAL VIEW stack(4, 'Live', d.a / 1e12, 'Time travel', d.tt / 1e12,\n",
+    "                      'Other', d.o / 1e12, 'Waiting on vacuum', d.v / 1e12) s AS storage_type, tb\n",
+    "ORDER BY week_ending\n"
+   ]
+  },
+  {
+   "name": "ds_po_summary",
+   "displayName": "PO activity, last 7 days",
+   "queryLines": [
+    "SELECT count(DISTINCT CASE WHEN operation_status = 'SUCCESSFUL' THEN table_id END) AS tables_maintained,\n",
+    "  count_if(operation_status = 'SUCCESSFUL') / count(*) AS success_share,\n",
+    "  sum(CASE WHEN operation_type = 'VACUUM' AND operation_status = 'SUCCESSFUL'\n",
+    "           THEN CAST(operation_metrics['amount_of_data_deleted_bytes'] AS DOUBLE) END) / 1e12 AS vacuum_deleted_tb\n",
+    "FROM system.storage.predictive_optimization_operations_history\n",
+    "WHERE start_time >= date_sub(current_date(), 7) AND start_time < current_date()\n"
+   ]
+  },
+  {
+   "name": "ds_vacuum_weekly",
+   "displayName": "Data removed by PO VACUUM, weekly",
+   "queryLines": [
+    "SELECT CAST(date_trunc('WEEK', start_time) AS DATE) AS week_start,\n",
+    "  round(sum(CAST(operation_metrics['amount_of_data_deleted_bytes'] AS DOUBLE)) / 1e12, 3) AS deleted_tb\n",
+    "FROM system.storage.predictive_optimization_operations_history\n",
+    "WHERE operation_type = 'VACUUM' AND operation_status = 'SUCCESSFUL'\n",
+    "  AND start_time >= date_sub(date_trunc('WEEK', current_date()), 91)\n",
+    "  AND start_time < date_trunc('WEEK', current_date())\n",
+    "GROUP BY ALL\n",
+    "ORDER BY week_start\n"
+   ]
+  },
+  {
+   "name": "ds_review",
+   "displayName": "Tables to review",
+   "queryLines": [
+    "WITH latest AS (\n",
+    "  SELECT max(snapshot_date) AS d FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 8) AND snapshot_date < current_date()\n",
+    "),\n",
+    "snap AS (\n",
+    "  SELECT t.table_id, t.catalog_name, t.schema_name, t.table_name,\n",
+    "    concat_ws('.', t.catalog_name, t.schema_name, t.table_name) AS table_full_name,\n",
+    "    t.table_owner, t.table_type, t.metric_type, t.table_creation_time,\n",
+    "    coalesce(t.predictive_optimization_enabled, false) AS po_enabled,\n",
+    "    t.active_bytes, t.total_bytes, t.time_travel_bytes, t.vacuumable_bytes,\n",
+    "    CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END AS overhead_bytes,\n",
+    "    CASE WHEN t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes END AS other_bytes\n",
+    "  FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
+    "  WHERE t.table_dropped_time IS NULL AND t.total_bytes IS NOT NULL\n",
+    "    AND CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END >= CAST(:review_min_tb AS DOUBLE) * 1e12\n",
+    "),\n",
+    "steady AS (\n",
+    "  SELECT table_id,\n",
+    "    count(*) AS calc_readings,\n",
+    "    min(CASE WHEN total_bytes - active_bytes - time_travel_bytes - vacuumable_bytes < 0 THEN 0 ELSE total_bytes - active_bytes - time_travel_bytes - vacuumable_bytes END) AS min_other,\n",
+    "    min(try_divide(total_bytes - active_bytes - time_travel_bytes - vacuumable_bytes, active_bytes)) AS min_other_share\n",
+    "  FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 30) AND snapshot_date < current_date()\n",
+    "    AND metric_type = 'CALCULATED' AND table_dropped_time IS NULL AND total_bytes IS NOT NULL\n",
+    "  GROUP BY table_id\n",
+    "),\n",
+    "clone_ids AS (\n",
+    "  SELECT t.table_id,\n",
+    "    max(CASE WHEN t.clone_details.type = 'SHALLOW_CLONE' THEN t.clone_details.parent_id END) AS parent_id,\n",
+    "    max_by(concat_ws('.', t.catalog_name, t.schema_name, t.table_name), t.snapshot_date) AS clone_full_name,\n",
+    "    max_by(t.table_owner, t.snapshot_date) AS clone_owner,\n",
+    "    CAST(max(t.table_creation_time) AS DATE) AS clone_created,\n",
+    "    max(t.table_dropped_time) AS dropped_time,\n",
+    "    max(CASE WHEN t.snapshot_date = l.d AND t.table_dropped_time IS NULL THEN 1 ELSE 0 END) AS live_now\n",
+    "  FROM system.storage.table_metrics_history t CROSS JOIN latest l\n",
+    "  WHERE t.snapshot_date > date_sub(l.d, 30 + 14) AND t.snapshot_date <= l.d\n",
+    "    AND (t.clone_details.type = 'SHALLOW_CLONE' OR t.table_dropped_time IS NOT NULL)\n",
+    "  GROUP BY t.table_id\n",
+    "),\n",
+    "clone_list AS (\n",
+    "  SELECT * FROM clone_ids\n",
+    "  WHERE parent_id IS NOT NULL\n",
+    "    AND (live_now = 1 OR dropped_time >= date_sub(current_date(), 30))\n",
+    "),\n",
+    "clones AS (\n",
+    "  SELECT parent_id,\n",
+    "    count_if(live_now = 1) AS shallow_clones,\n",
+    "    count_if(live_now = 0) AS dropped_clones,\n",
+    "    max(CASE WHEN live_now = 0 THEN dropped_time END) AS last_clone_dropped\n",
+    "  FROM clone_list\n",
+    "  GROUP BY parent_id\n",
+    "),\n",
+    "po AS (\n",
+    "  SELECT table_id,\n",
+    "    sum(CASE WHEN operation_type = 'CLUSTERING' AND start_time >= date_sub(current_date(), 7)\n",
+    "             THEN CAST(operation_metrics['amount_of_data_removed_bytes'] AS DOUBLE) END) AS po_cluster_removed_7d,\n",
+    "    max(CASE WHEN operation_type = 'VACUUM' THEN 1 ELSE 0 END) AS po_vacuumed_30d,\n",
+    "    max(CASE WHEN operation_type = 'VACUUM' THEN start_time END) AS last_po_vacuum\n",
+    "  FROM system.storage.predictive_optimization_operations_history\n",
+    "  WHERE start_time >= date_sub(current_date(), 30) AND operation_status = 'SUCCESSFUL'\n",
+    "  GROUP BY table_id\n",
+    "),\n",
+    "cl30 AS (\n",
+    "  SELECT table_id, sum(coalesce(CAST(operation_metrics['amount_of_clustered_data_bytes'] AS DOUBLE), CAST(operation_metrics['amount_of_data_removed_bytes'] AS DOUBLE))) AS clustered_30d\n",
+    "  FROM system.storage.predictive_optimization_operations_history\n",
+    "  WHERE operation_type = 'CLUSTERING' AND operation_status = 'SUCCESSFUL'\n",
+    "    AND start_time >= date_sub(current_date(), 30)\n",
+    "  GROUP BY table_id\n",
+    "),\n",
+    "b30 AS (\n",
+    "  SELECT t.table_id, max_by(t.active_bytes, t.snapshot_date) AS active_bytes\n",
+    "  FROM system.storage.table_metrics_history t CROSS JOIN latest l\n",
+    "  WHERE t.snapshot_date <= date_sub(l.d, 30) AND t.snapshot_date > date_sub(l.d, 30 + 14)\n",
+    "  GROUP BY t.table_id\n",
+    "),\n",
+    "j AS (\n",
+    "  SELECT s.*, coalesce(p.po_vacuumed_30d, 0) AS po_vac, p.last_po_vacuum,\n",
+    "    (coalesce(c30.clustered_30d, 0) >= CAST(:cluster_min_tb AS DOUBLE) * 1e12 AND ((CASE WHEN CAST(s.table_creation_time AS DATE) > date_sub(l.d, 30) THEN s.active_bytes ELSE s.active_bytes - b30.active_bytes END > 0 AND coalesce(c30.clustered_30d, 0) >= CAST(:cluster_mult AS DOUBLE) * CASE WHEN CAST(s.table_creation_time AS DATE) > date_sub(l.d, 30) THEN s.active_bytes ELSE s.active_bytes - b30.active_bytes END) OR (CASE WHEN CAST(s.table_creation_time AS DATE) > date_sub(l.d, 30) THEN s.active_bytes ELSE s.active_bytes - b30.active_bytes END <= 0 AND coalesce(c30.clustered_30d, 0) >= s.active_bytes))) AS cluster_heavy,\n",
+    "    least(coalesce(try_divide(p.po_cluster_removed_7d, s.time_travel_bytes), 0), 1) AS po_share,\n",
+    "    coalesce(st.calc_readings, 0) >= 3 AND coalesce(st.min_other, 0) >= 20 * 1e12\n",
+    "      AND coalesce(st.min_other_share, 0) >= 25 / 100.0 AS steady_other,\n",
+    "    coalesce(c.shallow_clones, 0) AS shallow_clones,\n",
+    "    coalesce(c.dropped_clones, 0) AS dropped_clones, c.last_clone_dropped\n",
+    "  FROM snap s CROSS JOIN latest l\n",
+    "  LEFT JOIN po p ON s.table_id = p.table_id\n",
+    "  LEFT JOIN cl30 c30 ON s.table_id = c30.table_id\n",
+    "  LEFT JOIN b30 ON s.table_id = b30.table_id\n",
+    "  LEFT JOIN steady st ON s.table_id = st.table_id\n",
+    "  LEFT JOIN clones c ON s.table_id = c.parent_id\n",
+    "),\n",
+    "r AS (\n",
+    "  SELECT j.*,\n",
+    "    CASE\n",
+    "      WHEN vacuumable_bytes >= CAST(:vac_min_tb AS DOUBLE) * 1e12 AND (NOT po_enabled OR last_po_vacuum IS NULL\n",
+    "        OR last_po_vacuum < date_sub(current_date(), 7)) THEN 1\n",
+    "      WHEN steady_other AND shallow_clones > 0 THEN 2\n",
+    "      WHEN steady_other AND dropped_clones > 0 THEN 3\n",
+    "      WHEN steady_other THEN 4\n",
+    "      WHEN time_travel_bytes < CAST(:review_min_tb AS DOUBLE) * 1e12 THEN 8\n",
+    "      WHEN time_travel_bytes >= 3 * active_bytes AND po_share < 50 / 100.0 THEN 5\n",
+    "      WHEN po_share >= 50 / 100.0 AND cluster_heavy THEN 6\n",
+    "      WHEN time_travel_bytes >= active_bytes THEN 7\n",
+    "      ELSE 8\n",
+    "    END AS rule\n",
+    "  FROM j\n",
+    ")\n",
+    "SELECT table_full_name, catalog_name, schema_name, table_owner,\n",
+    "  CASE rule\n",
+    "    WHEN 1 THEN CASE WHEN po_enabled THEN 'Run VACUUM. PO hasn\\'t vacuumed this table in 7 days'\n",
+    "                     ELSE 'Turn PO on, or run VACUUM' END\n",
+    "    WHEN 2 THEN 'Drop shallow clones you don\\'t need, then run VACUUM FULL'\n",
+    "    WHEN 3 THEN concat('Run VACUUM FULL after ', CAST(date_add(CAST(last_clone_dropped AS DATE), 7) AS STRING),\n",
+    "                       ', when the dropped shallow clone can no longer be undropped (7 days by default)')\n",
+    "    WHEN 4 THEN 'Run VACUUM FULL, then check whether other storage drops'\n",
+    "    WHEN 5 THEN 'Check how the job writes this table. Write only the changed data, for example MERGE with deletion vectors or replaceWhere, instead of replacing the whole table'\n",
+    "    WHEN 6 THEN 'Check how the job writes this table, and that queries filter on the clustering keys'\n",
+    "    WHEN 7 THEN 'Check the table\\'s retention. If it\\'s over 7 days, lowering it to 7 frees time travel once VACUUM runs. If it\\'s 7 days, reduce how often the job rewrites the table'\n",
+    "    ELSE 'Monitor'\n",
+    "  END AS recommended_action,\n",
+    "  round(CASE WHEN rule = 1 THEN vacuumable_bytes WHEN rule IN (2, 3, 4) THEN other_bytes WHEN rule = 8 THEN overhead_bytes\n",
+    "             ELSE time_travel_bytes END / 1e12, 2) AS impact_tb,\n",
+    "  round(active_bytes / 1e12, 2) AS live_tb,\n",
+    "  round(time_travel_bytes / 1e12, 2) AS time_travel_tb,\n",
+    "  round(other_bytes / 1e12, 2) AS other_tb,\n",
+    "  round(vacuumable_bytes / 1e12, 2) AS vacuumable_tb,\n",
+    "  round(try_divide(time_travel_bytes, active_bytes), 1) AS time_travel_x_live,\n",
+    "  round(po_share, 2) AS po_share,\n",
+    "  CASE WHEN po_enabled THEN 'On' ELSE 'Off' END AS po_status,\n",
+    "  metric_type,\n",
+    "  shallow_clones\n",
+    "FROM r\n",
+    "ORDER BY CASE WHEN rule = 8 THEN 1 ELSE 0 END, impact_tb DESC\n"
+   ],
+   "parameters": [
+    {
+     "displayName": "Minimum overhead (TB)",
+     "keyword": "review_min_tb",
+     "dataType": "DECIMAL",
+     "defaultSelection": {
+      "values": {
+       "dataType": "DECIMAL",
+       "values": [
+        {
+         "value": "1"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "displayName": "Vacuum backlog (TB)",
+     "keyword": "vac_min_tb",
+     "dataType": "DECIMAL",
+     "defaultSelection": {
+      "values": {
+       "dataType": "DECIMAL",
+       "values": [
+        {
+         "value": "1"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "displayName": "Rewrites per TB growth (x)",
+     "keyword": "cluster_mult",
+     "dataType": "DECIMAL",
+     "defaultSelection": {
+      "values": {
+       "dataType": "DECIMAL",
+       "values": [
+        {
+         "value": "10"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "displayName": "Minimum rewrites (TB)",
+     "keyword": "cluster_min_tb",
+     "dataType": "DECIMAL",
+     "defaultSelection": {
+      "values": {
+       "dataType": "DECIMAL",
+       "values": [
+        {
+         "value": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "ds_growth",
+   "displayName": "Fastest growing tables",
+   "queryLines": [
+    "WITH latest AS (\n",
+    "  SELECT max(snapshot_date) AS d FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 8) AND snapshot_date < current_date()\n",
+    "),\n",
+    "now_ AS (\n",
+    "  SELECT t.table_id, t.catalog_name, t.schema_name, concat_ws('.', t.catalog_name, t.schema_name, t.table_name) AS table_full_name, t.table_owner, t.active_bytes,\n",
+    "    t.table_creation_time\n",
+    "  FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
+    "  WHERE t.table_dropped_time IS NULL AND t.table_id NOT IN (SELECT table_id FROM system.storage.table_metrics_history WHERE clone_details.type = 'SHALLOW_CLONE' AND snapshot_date >= date_sub(current_date(), 120))\n",
+    "),\n",
+    "d30 AS (\n",
+    "  SELECT t.table_id, max_by(t.active_bytes, t.snapshot_date) AS active_bytes\n",
+    "  FROM system.storage.table_metrics_history t CROSS JOIN latest l\n",
+    "  WHERE t.snapshot_date <= date_sub(l.d, 30) AND t.snapshot_date > date_sub(l.d, 30 + 14)\n",
+    "  GROUP BY t.table_id\n",
+    "),\n",
+    "d90 AS (\n",
+    "  SELECT t.table_id, max_by(t.active_bytes, t.snapshot_date) AS active_bytes\n",
+    "  FROM system.storage.table_metrics_history t CROSS JOIN latest l\n",
+    "  WHERE t.snapshot_date <= date_sub(l.d, 90) AND t.snapshot_date > date_sub(l.d, 90 + 14)\n",
+    "  GROUP BY t.table_id\n",
+    "),\n",
+    "g AS (\n",
+    "  SELECT n.*, CASE WHEN CAST(n.table_creation_time AS DATE) > date_sub(l.d, 30) THEN n.active_bytes ELSE n.active_bytes - a.active_bytes END AS growth_30d, CASE WHEN CAST(n.table_creation_time AS DATE) > date_sub(l.d, 90) THEN n.active_bytes ELSE n.active_bytes - b.active_bytes END AS growth_90d,\n",
+    "    CAST(n.table_creation_time AS DATE) > date_sub(l.d, 90) AS new_90d\n",
+    "  FROM now_ n CROSS JOIN latest l\n",
+    "  LEFT JOIN d30 a ON n.table_id = a.table_id\n",
+    "  LEFT JOIN d90 b ON n.table_id = b.table_id\n",
+    ")\n",
+    "SELECT table_full_name, catalog_name, schema_name, table_owner,\n",
+    "  round(active_bytes / 1e12, 2) AS live_tb,\n",
+    "  round(growth_30d / 1e12, 2) AS growth_30d_tb,\n",
+    "  round(growth_90d / 1e12, 2) AS growth_90d_tb,\n",
+    "  CASE WHEN new_90d THEN 'Yes' ELSE 'No' END AS new_in_90d\n",
+    "FROM g\n",
+    "WHERE growth_30d > 0 OR growth_90d > 0\n",
+    "ORDER BY growth_30d DESC NULLS LAST\n",
+    "LIMIT 500\n"
+   ]
+  },
+  {
+   "name": "ds_unlabeled",
+   "displayName": "Other storage by table",
+   "queryLines": [
+    "WITH latest AS (\n",
+    "  SELECT max(snapshot_date) AS d FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 8) AND snapshot_date < current_date()\n",
+    "),\n",
+    "clone_ids AS (\n",
+    "  SELECT t.table_id,\n",
+    "    max(CASE WHEN t.clone_details.type = 'SHALLOW_CLONE' THEN t.clone_details.parent_id END) AS parent_id,\n",
+    "    max_by(concat_ws('.', t.catalog_name, t.schema_name, t.table_name), t.snapshot_date) AS clone_full_name,\n",
+    "    max_by(t.table_owner, t.snapshot_date) AS clone_owner,\n",
+    "    CAST(max(t.table_creation_time) AS DATE) AS clone_created,\n",
+    "    max(t.table_dropped_time) AS dropped_time,\n",
+    "    max(CASE WHEN t.snapshot_date = l.d AND t.table_dropped_time IS NULL THEN 1 ELSE 0 END) AS live_now\n",
+    "  FROM system.storage.table_metrics_history t CROSS JOIN latest l\n",
+    "  WHERE t.snapshot_date > date_sub(l.d, 30 + 14) AND t.snapshot_date <= l.d\n",
+    "    AND (t.clone_details.type = 'SHALLOW_CLONE' OR t.table_dropped_time IS NOT NULL)\n",
+    "  GROUP BY t.table_id\n",
+    "),\n",
+    "clone_list AS (\n",
+    "  SELECT * FROM clone_ids\n",
+    "  WHERE parent_id IS NOT NULL\n",
+    "    AND (live_now = 1 OR dropped_time >= date_sub(current_date(), 30))\n",
+    "),\n",
+    "clones AS (\n",
+    "  SELECT parent_id,\n",
+    "    count_if(live_now = 1) AS shallow_clones,\n",
+    "    count_if(live_now = 0) AS dropped_clones,\n",
+    "    max(CASE WHEN live_now = 0 THEN dropped_time END) AS last_clone_dropped\n",
+    "  FROM clone_list\n",
+    "  GROUP BY parent_id\n",
+    ")\n",
+    "SELECT concat_ws('.', t.catalog_name, t.schema_name, t.table_name) AS table_full_name, t.catalog_name, t.schema_name, t.table_owner,\n",
+    "  round(t.active_bytes / 1e12, 2) AS live_tb,\n",
+    "  round((t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes) / 1e12, 2) AS other_tb,\n",
+    "  t.total_files - t.active_files - t.time_travel_files - t.vacuumable_files AS other_files,\n",
+    "  round(try_divide(t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes,\n",
+    "                   t.total_files - t.active_files - t.time_travel_files - t.vacuumable_files) / 1e6, 0) AS avg_other_file_mb,\n",
+    "  t.metric_type,\n",
+    "  coalesce(c.shallow_clones, 0) AS shallow_clones,\n",
+    "  coalesce(c.dropped_clones, 0) AS dropped_clones\n",
+    "FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
+    "LEFT JOIN clones c ON t.table_id = c.parent_id\n",
+    "WHERE t.table_dropped_time IS NULL\n",
+    "  AND t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes >= 1 * 1e12\n",
+    "ORDER BY other_tb DESC\n",
+    "LIMIT 200\n"
+   ]
+  },
+  {
+   "name": "ds_clones",
+   "displayName": "Shallow clones of tables with other storage",
+   "queryLines": [
+    "WITH latest AS (\n",
+    "  SELECT max(snapshot_date) AS d FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 8) AND snapshot_date < current_date()\n",
+    "),\n",
+    "clone_ids AS (\n",
+    "  SELECT t.table_id,\n",
+    "    max(CASE WHEN t.clone_details.type = 'SHALLOW_CLONE' THEN t.clone_details.parent_id END) AS parent_id,\n",
+    "    max_by(concat_ws('.', t.catalog_name, t.schema_name, t.table_name), t.snapshot_date) AS clone_full_name,\n",
+    "    max_by(t.table_owner, t.snapshot_date) AS clone_owner,\n",
+    "    CAST(max(t.table_creation_time) AS DATE) AS clone_created,\n",
+    "    max(t.table_dropped_time) AS dropped_time,\n",
+    "    max(CASE WHEN t.snapshot_date = l.d AND t.table_dropped_time IS NULL THEN 1 ELSE 0 END) AS live_now\n",
+    "  FROM system.storage.table_metrics_history t CROSS JOIN latest l\n",
+    "  WHERE t.snapshot_date > date_sub(l.d, 30 + 14) AND t.snapshot_date <= l.d\n",
+    "    AND (t.clone_details.type = 'SHALLOW_CLONE' OR t.table_dropped_time IS NOT NULL)\n",
+    "  GROUP BY t.table_id\n",
+    "),\n",
+    "clone_list AS (\n",
+    "  SELECT * FROM clone_ids\n",
+    "  WHERE parent_id IS NOT NULL\n",
+    "    AND (live_now = 1 OR dropped_time >= date_sub(current_date(), 30))\n",
+    "),\n",
+    "clones AS (\n",
+    "  SELECT parent_id,\n",
+    "    count_if(live_now = 1) AS shallow_clones,\n",
+    "    count_if(live_now = 0) AS dropped_clones,\n",
+    "    max(CASE WHEN live_now = 0 THEN dropped_time END) AS last_clone_dropped\n",
+    "  FROM clone_list\n",
+    "  GROUP BY parent_id\n",
+    "),\n",
+    "p AS (\n",
+    "  SELECT t.table_id, concat_ws('.', t.catalog_name, t.schema_name, t.table_name) AS source_full_name, t.catalog_name, t.schema_name, t.table_owner AS source_owner,\n",
+    "    CASE WHEN t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes END AS other_bytes, t.active_bytes\n",
+    "  FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
+    "  WHERE t.table_dropped_time IS NULL\n",
+    ")\n",
+    "SELECT p.source_full_name, p.catalog_name, p.schema_name, p.source_owner,\n",
+    "  coalesce(nullif(c.clone_full_name, ''), c.table_id) AS clone_full_name, c.clone_owner, c.clone_created,\n",
+    "  CASE WHEN c.live_now = 1 THEN 'Exists'\n",
+    "       ELSE concat('Dropped ', CAST(CAST(c.dropped_time AS DATE) AS STRING)) END AS clone_status,\n",
+    "  CASE WHEN c.live_now = 1 THEN 'Ask the clone owner if the clone is still needed'\n",
+    "       WHEN cc.shallow_clones > 0 THEN 'Drop the other shallow clones of the source table first'\n",
+    "       ELSE concat('Run VACUUM FULL on the source table after ',\n",
+    "                   CAST(date_add(CAST(cc.last_clone_dropped AS DATE), 7) AS STRING)) END AS next_step,\n",
+    "  round(p.other_bytes / 1e12, 2) AS source_other_tb, round(p.active_bytes / 1e12, 2) AS source_live_tb\n",
+    "FROM clone_list c JOIN p ON c.parent_id = p.table_id\n",
+    "JOIN clones cc ON c.parent_id = cc.parent_id\n",
+    "WHERE coalesce(p.other_bytes, 0) >= 1 * 1e12\n",
+    "ORDER BY p.other_bytes DESC, c.live_now DESC, c.clone_created\n"
+   ]
+  },
+  {
+   "name": "ds_cluster_effort",
+   "displayName": "Tables where PO clustering rewrites far more than the table grows",
+   "queryLines": [
+    "WITH latest AS (\n",
+    "  SELECT max(snapshot_date) AS d FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 8) AND snapshot_date < current_date()\n",
+    "),\n",
+    "now_ AS (\n",
+    "  SELECT t.table_id, concat_ws('.', t.catalog_name, t.schema_name, t.table_name) AS table_full_name, t.catalog_name, t.schema_name, t.table_owner, t.active_bytes,\n",
+    "    t.table_creation_time\n",
+    "  FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
+    "  WHERE t.table_dropped_time IS NULL\n",
+    "),\n",
+    "then_ AS (\n",
+    "  SELECT t.table_id, max_by(t.active_bytes, t.snapshot_date) AS active_bytes\n",
+    "  FROM system.storage.table_metrics_history t CROSS JOIN latest l\n",
+    "  WHERE t.snapshot_date <= date_sub(l.d, 30) AND t.snapshot_date > date_sub(l.d, 30 + 14)\n",
+    "  GROUP BY t.table_id\n",
+    "),\n",
+    "cl AS (\n",
+    "  SELECT table_id, count(*) AS runs_30d, sum(coalesce(CAST(operation_metrics['amount_of_clustered_data_bytes'] AS DOUBLE), CAST(operation_metrics['amount_of_data_removed_bytes'] AS DOUBLE))) AS clustered_bytes\n",
+    "  FROM system.storage.predictive_optimization_operations_history\n",
+    "  WHERE operation_type = 'CLUSTERING' AND operation_status = 'SUCCESSFUL'\n",
+    "    AND start_time >= date_sub(current_date(), 30)\n",
+    "  GROUP BY table_id\n",
+    "),\n",
+    "g AS (\n",
+    "  SELECT n.*, CASE WHEN CAST(n.table_creation_time AS DATE) > date_sub(l.d, 30) THEN n.active_bytes ELSE n.active_bytes - th.active_bytes END AS growth\n",
+    "  FROM now_ n CROSS JOIN latest l\n",
+    "  LEFT JOIN then_ th ON n.table_id = th.table_id\n",
+    ")\n",
+    "SELECT n.table_full_name, n.catalog_name, n.schema_name, n.table_owner,\n",
+    "  round(n.active_bytes / 1e12, 2) AS live_tb,\n",
+    "  round(n.growth / 1e12, 2) AS growth_tb_30d,\n",
+    "  round(c.clustered_bytes / 1e12, 2) AS clustered_tb_30d,\n",
+    "  round(CASE WHEN n.growth > 0 THEN c.clustered_bytes / n.growth END, 1) AS clustered_per_tb_growth\n",
+    "FROM cl c JOIN g n ON c.table_id = n.table_id\n",
+    "WHERE (c.clustered_bytes >= CAST(:cluster_min_tb AS DOUBLE) * 1e12 AND ((n.growth > 0 AND c.clustered_bytes >= CAST(:cluster_mult AS DOUBLE) * n.growth) OR (n.growth <= 0 AND c.clustered_bytes >= n.active_bytes)))\n",
+    "ORDER BY c.clustered_bytes DESC\n"
+   ],
+   "parameters": [
+    {
+     "displayName": "Rewrites per TB growth (x)",
+     "keyword": "cluster_mult",
+     "dataType": "DECIMAL",
+     "defaultSelection": {
+      "values": {
+       "dataType": "DECIMAL",
+       "values": [
+        {
+         "value": "10"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "displayName": "Minimum rewrites (TB)",
+     "keyword": "cluster_min_tb",
+     "dataType": "DECIMAL",
+     "defaultSelection": {
+      "values": {
+       "dataType": "DECIMAL",
+       "values": [
+        {
+         "value": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "ds_po_failures",
+   "displayName": "PO operations with no success since a failure",
+   "queryLines": [
+    "WITH latest AS (\n",
+    "  SELECT max(snapshot_date) AS d FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 8) AND snapshot_date < current_date()\n",
+    "),\n",
+    "live AS (\n",
+    "  SELECT t.table_id, concat_ws('.', t.catalog_name, t.schema_name, t.table_name) AS table_full_name, t.catalog_name, t.schema_name, t.table_owner, t.active_bytes\n",
+    "  FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
+    "  WHERE t.table_dropped_time IS NULL AND coalesce(t.predictive_optimization_enabled, false)\n",
+    "),\n",
+    "ops AS (\n",
+    "  SELECT table_id, operation_type, operation_status, start_time\n",
+    "  FROM system.storage.predictive_optimization_operations_history\n",
+    "  WHERE start_time >= date_sub(current_date(), 90)\n",
+    "),\n",
+    "last_ok AS (\n",
+    "  SELECT table_id, operation_type, max(CASE WHEN operation_status = 'SUCCESSFUL' THEN start_time END) AS last_success\n",
+    "  FROM ops\n",
+    "  GROUP BY ALL\n",
+    "),\n",
+    "f AS (\n",
+    "  SELECT o.table_id, o.operation_type, count(*) AS failures,\n",
+    "    min(o.start_time) AS first_failure, max(o.start_time) AS last_failure,\n",
+    "    max_by(regexp_replace(o.operation_status, '^FAILED: ', ''), o.start_time) AS reason\n",
+    "  FROM ops o JOIN last_ok k ON o.table_id = k.table_id AND o.operation_type = k.operation_type\n",
+    "  WHERE o.operation_status LIKE 'FAILED%' AND (k.last_success IS NULL OR o.start_time > k.last_success)\n",
+    "  GROUP BY ALL\n",
+    ")\n",
+    "SELECT v.table_full_name, v.catalog_name, v.schema_name, v.table_owner, f.operation_type, f.reason,\n",
+    "  f.failures, CAST(f.first_failure AS DATE) AS first_failure, CAST(f.last_failure AS DATE) AS last_failure,\n",
+    "  CASE WHEN k.last_success IS NULL THEN 'None in 90 days'\n",
+    "       ELSE CAST(CAST(k.last_success AS DATE) AS STRING) END AS last_success\n",
+    "FROM f JOIN live v ON f.table_id = v.table_id\n",
+    "JOIN last_ok k ON f.table_id = k.table_id AND f.operation_type = k.operation_type\n",
+    "WHERE f.first_failure < date_sub(current_date(), 7)\n",
+    "ORDER BY v.active_bytes DESC\n"
+   ]
+  },
+  {
+   "name": "ds_analyze_weekly",
+   "displayName": "Tables where PO refreshed statistics by week",
+   "queryLines": [
+    "SELECT CAST(date_trunc('WEEK', start_time) AS DATE) AS week_start, catalog_name,\n",
+    "  count(DISTINCT table_id) AS refresh_tables\n",
+    "FROM system.storage.predictive_optimization_operations_history\n",
+    "WHERE operation_type = 'ANALYZE' AND (CASE WHEN operation_status <> 'SUCCESSFUL' THEN 'Failed'\n",
+    "       WHEN operation_metrics['staleness_percentage_reduced'] = '100' THEN 'First collection'\n",
+    "       ELSE 'Refresh' END) = 'Refresh'\n",
+    "  AND start_time >= date_sub(date_trunc('WEEK', current_date()), 91)\n",
+    "  AND start_time < date_trunc('WEEK', current_date())\n",
+    "GROUP BY ALL\n",
+    "ORDER BY week_start\n"
+   ]
+  },
+  {
+   "name": "ds_analyze_tables",
+   "displayName": "PO ANALYZE on large tables",
+   "queryLines": [
+    "WITH latest AS (\n",
+    "  SELECT max(snapshot_date) AS d FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 8) AND snapshot_date < current_date()\n",
+    "),\n",
+    "live AS (\n",
+    "  SELECT t.table_id, concat_ws('.', t.catalog_name, t.schema_name, t.table_name) AS table_full_name, t.catalog_name, t.schema_name, t.table_owner, t.active_bytes\n",
+    "  FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
+    "  WHERE t.table_dropped_time IS NULL AND coalesce(t.predictive_optimization_enabled, false)\n",
+    "    AND t.active_bytes >= CAST(:analyze_min_tb AS DOUBLE) * 1e12\n",
+    "),\n",
+    "a AS (\n",
+    "  SELECT table_id,\n",
+    "    count_if((CASE WHEN operation_status <> 'SUCCESSFUL' THEN 'Failed'\n",
+    "       WHEN operation_metrics['staleness_percentage_reduced'] = '100' THEN 'First collection'\n",
+    "       ELSE 'Refresh' END) = 'Refresh') AS refreshes,\n",
+    "    max(CASE WHEN operation_status = 'SUCCESSFUL' THEN start_time END) AS last_success\n",
+    "  FROM system.storage.predictive_optimization_operations_history\n",
+    "  WHERE operation_type = 'ANALYZE' AND start_time >= date_sub(current_date(), 90)\n",
+    "  GROUP BY table_id\n",
+    ")\n",
+    "SELECT v.table_full_name, v.catalog_name, v.schema_name, v.table_owner,\n",
+    "  round(v.active_bytes / 1e12, 2) AS live_tb,\n",
+    "  CASE WHEN a.last_success IS NULL THEN 'None in 90 days'\n",
+    "       ELSE CAST(CAST(a.last_success AS DATE) AS STRING) END AS analyze_last_success,\n",
+    "  coalesce(a.refreshes, 0) AS analyze_refreshes_90d\n",
+    "FROM live v LEFT JOIN a ON a.table_id = v.table_id\n",
+    "ORDER BY v.active_bytes DESC\n"
+   ],
+   "parameters": [
+    {
+     "displayName": "Large table for ANALYZE (TB)",
+     "keyword": "analyze_min_tb",
+     "dataType": "DECIMAL",
+     "defaultSelection": {
+      "values": {
+       "dataType": "DECIMAL",
+       "values": [
+        {
+         "value": "1"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "ds_po_daily",
+   "displayName": "Tables PO maintained by day and operation",
+   "queryLines": [
+    "SELECT CAST(start_time AS DATE) AS day, catalog_name,\n",
+    "  CASE operation_type WHEN 'CLUSTERING' THEN 'Clustering' WHEN 'COMPACTION' THEN 'Compaction'\n",
+    "       WHEN 'VACUUM' THEN 'Vacuum' WHEN 'ANALYZE' THEN 'Analyze' ELSE 'Other' END AS operation,\n",
+    "  count(DISTINCT table_id) AS tables\n",
+    "FROM system.storage.predictive_optimization_operations_history\n",
+    "WHERE operation_status = 'SUCCESSFUL'\n",
+    "  AND start_time >= date_sub(current_date(), 60) AND start_time < current_date()\n",
+    "GROUP BY ALL\n",
+    "ORDER BY day\n"
+   ]
+  },
+  {
+   "name": "ds_cluster_bursts",
+   "displayName": "Large one-day PO clustering rewrites",
+   "queryLines": [
+    "WITH latest AS (\n",
+    "  SELECT max(snapshot_date) AS d FROM system.storage.table_metrics_history\n",
+    "  WHERE snapshot_date >= date_sub(current_date(), 8) AND snapshot_date < current_date()\n",
+    "),\n",
+    "live AS (\n",
+    "  SELECT t.table_id, concat_ws('.', t.catalog_name, t.schema_name, t.table_name) AS table_full_name, t.catalog_name, t.schema_name, t.table_owner, t.active_bytes\n",
+    "  FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
+    "  WHERE t.table_dropped_time IS NULL\n",
+    "),\n",
+    "c AS (\n",
+    "  SELECT table_id, CAST(start_time AS DATE) AS day, sum(coalesce(CAST(operation_metrics['amount_of_clustered_data_bytes'] AS DOUBLE), CAST(operation_metrics['amount_of_data_removed_bytes'] AS DOUBLE))) AS rewritten\n",
+    "  FROM system.storage.predictive_optimization_operations_history\n",
+    "  WHERE operation_type = 'CLUSTERING' AND operation_status = 'SUCCESSFUL'\n",
+    "    AND start_time >= date_sub(current_date(), 60) AND start_time < current_date()\n",
+    "  GROUP BY ALL\n",
+    "),\n",
+    "big AS (\n",
+    "  SELECT * FROM c\n",
+    "  WHERE day >= date_sub(current_date(), 30) AND rewritten >= 5 * 1e12\n",
+    "),\n",
+    "earlier AS (\n",
+    "  SELECT b.table_id, b.day, max(p.rewritten) AS largest_earlier_day\n",
+    "  FROM big b JOIN c p ON p.table_id = b.table_id AND p.day < b.day AND p.day >= date_sub(b.day, 30)\n",
+    "  GROUP BY ALL\n",
+    ")\n",
+    "SELECT v.table_full_name, v.catalog_name, v.schema_name, v.table_owner,\n",
+    "  round(v.active_bytes / 1e12, 2) AS live_tb,\n",
+    "  b.day AS rewrite_date,\n",
+    "  round(b.rewritten / 1e12, 2) AS rewritten_tb,\n",
+    "  round(e.largest_earlier_day / 1e12, 2) AS largest_earlier_day_tb,\n",
+    "  round(b.rewritten / e.largest_earlier_day, 0) AS times_largest_earlier_day\n",
+    "FROM big b JOIN earlier e ON b.table_id = e.table_id AND b.day = e.day\n",
+    "JOIN live v ON b.table_id = v.table_id\n",
+    "WHERE e.largest_earlier_day > 0 AND b.rewritten >= 5 * e.largest_earlier_day\n",
+    "ORDER BY b.day DESC, b.rewritten DESC\n"
+   ]
+  }
+ ],
+ "pages": [
+  {
+   "name": "summary",
+   "displayName": "Summary",
+   "pageType": "PAGE_TYPE_CANVAS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "p1_title",
+      "multilineTextboxSpec": {
+       "lines": [
+        "## Storage and Predictive Optimization"
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 12,
+      "height": 1
+     }
+    },
+    {
+     "widget": {
+      "name": "p1_sub",
+      "multilineTextboxSpec": {
+       "lines": [
+        "Storage and Predictive Optimization (PO) activity for Unity Catalog managed tables, materialized views and streaming tables. Storage is from the latest daily snapshot and leaves out external tables, old S3 object versions and shallow clones, which point to the source table's files."
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 1,
+      "width": 12,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "p1_total",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_storage_cat",
+         "fields": [
+          {
+           "name": "sum(total_pb)",
+           "expression": "SUM(`total_pb`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(total_pb)",
+         "displayName": "Total stored (PB)",
+         "format": {
+          "type": "number",
+          "decimalPlaces": {
+           "type": "exact",
+           "places": 2
+          }
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Total stored (PB)",
+        "description": "Live data plus overhead.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 3,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p1_live",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_storage_cat",
+         "fields": [
+          {
+           "name": "sum(live_pb)",
+           "expression": "SUM(`live_pb`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(live_pb)",
+         "displayName": "Live data (PB)",
+         "format": {
+          "type": "number",
+          "decimalPlaces": {
+           "type": "exact",
+           "places": 2
+          }
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Live data (PB)",
+        "description": "Data in the current table versions.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 4,
+      "y": 3,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p1_ratio",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_storage_cat",
+         "fields": [
+          {
+           "name": "measure(Overhead vs live)",
+           "expression": "MEASURE(`Overhead vs live`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "measure(Overhead vs live)",
+         "displayName": "Overhead vs live data",
+         "format": {
+          "type": "number-percent",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 0
+          }
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Overhead vs live data",
+        "description": "Non-live storage as a share of live.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 3,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p1_po_tables",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_po_summary",
+         "fields": [
+          {
+           "name": "sum(tables_maintained)",
+           "expression": "SUM(`tables_maintained`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(tables_maintained)",
+         "displayName": "Tables PO maintained, last 7 days",
+         "format": {
+          "type": "number",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 0
+          }
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tables PO maintained, last 7 days",
+        "description": "Tables with a successful PO operation.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 6,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p1_po_success",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_po_summary",
+         "fields": [
+          {
+           "name": "sum(success_share)",
+           "expression": "SUM(`success_share`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(success_share)",
+         "displayName": "PO operations that succeeded",
+         "format": {
+          "type": "number-percent",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "PO operations that succeeded",
+        "description": "Last 7 days, all operation types.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 4,
+      "y": 6,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p1_po_vacuum",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_po_summary",
+         "fields": [
+          {
+           "name": "sum(vacuum_deleted_tb)",
+           "expression": "SUM(`vacuum_deleted_tb`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(vacuum_deleted_tb)",
+         "displayName": "Data removed by PO VACUUM (TB)",
+         "format": {
+          "type": "number",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 0
+          }
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Data removed by PO VACUUM (TB)",
+        "description": "Old files deleted in the last 7 days.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 6,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p1_weekly",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_weekly",
+         "fields": [
+          {
+           "name": "week_ending",
+           "expression": "`week_ending`"
+          },
+          {
+           "name": "sum(tb)",
+           "expression": "SUM(`tb`)"
+          },
+          {
+           "name": "storage_type",
+           "expression": "`storage_type`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "area",
+       "encodings": {
+        "x": {
+         "fieldName": "week_ending",
+         "scale": {
+          "type": "temporal"
+         },
+         "displayName": "Last snapshot of the week"
+        },
+        "y": {
+         "fieldName": "sum(tb)",
+         "displayName": "TB",
+         "scale": {
+          "type": "quantitative"
+         },
+         "axis": {
+          "title": "TB"
+         }
+        },
+        "color": {
+         "fieldName": "storage_type",
+         "scale": {
+          "type": "categorical",
+          "mappings": [
+           {
+            "value": "Live",
+            "color": "#1D566B"
+           },
+           {
+            "value": "Time travel",
+            "color": "#FF3621"
+           },
+           {
+            "value": "Other",
+            "color": "#FFAB00"
+           },
+           {
+            "value": "Waiting on vacuum",
+            "color": "#2272B4"
+           }
+          ]
+         },
+         "displayName": "Storage type"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Storage by type, weekly (TB)",
+        "description": "Storage on the last snapshot of each week.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 9,
+      "width": 6,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "p1_vacuum_weekly",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_vacuum_weekly",
+         "fields": [
+          {
+           "name": "week_start",
+           "expression": "`week_start`"
+          },
+          {
+           "name": "sum(deleted_tb)",
+           "expression": "SUM(`deleted_tb`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "bar",
+       "encodings": {
+        "x": {
+         "fieldName": "week_start",
+         "scale": {
+          "type": "temporal"
+         },
+         "displayName": "Week starting"
+        },
+        "y": {
+         "fieldName": "sum(deleted_tb)",
+         "displayName": "TB",
+         "scale": {
+          "type": "quantitative"
+         },
+         "axis": {
+          "title": "TB"
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Data removed by PO VACUUM, weekly (TB)",
+        "description": "Old files PO VACUUM deleted in each complete week, while new writes keep adding files.",
+        "showDescription": true
+       },
+       "mark": {
+        "layout": "stack"
+       }
+      }
+     },
+     "position": {
+      "x": 6,
+      "y": 9,
+      "width": 6,
+      "height": 6
+     }
+    }
+   ]
+  },
+  {
+   "name": "storage",
+   "displayName": "Storage by table",
+   "pageType": "PAGE_TYPE_CANVAS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "p2_title",
+      "multilineTextboxSpec": {
+       "lines": [
+        "## Storage by table"
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 12,
+      "height": 1
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_sub",
+      "multilineTextboxSpec": {
+       "lines": [
+        "Storage by type, then the tables with the most overhead, each with a recommended action."
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 1,
+      "width": 8,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_catalog",
+      "queries": [
+       {
+        "name": "q_ds_storage_cat",
+        "query": {
+         "datasetName": "ds_storage_cat",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "q_ds_dropped",
+        "query": {
+         "datasetName": "ds_dropped",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "q_ds_review",
+        "query": {
+         "datasetName": "ds_review",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "q_ds_growth",
+        "query": {
+         "datasetName": "ds_growth",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "q_ds_unlabeled",
+        "query": {
+         "datasetName": "ds_unlabeled",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "q_ds_clones",
+        "query": {
+         "datasetName": "ds_clones",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_storage_cat"
+         },
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_dropped"
+         },
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_review"
+         },
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_growth"
+         },
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_unlabeled"
+         },
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_clones"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Catalog",
+        "description": "Show only tables in the selected catalogs.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 1,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_vac",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_storage_cat",
+         "fields": [
+          {
+           "name": "sum(vacuumable_pb)",
+           "expression": "SUM(`vacuumable_pb`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(vacuumable_pb)",
+         "displayName": "Waiting on vacuum (PB)",
+         "format": {
+          "type": "number",
+          "decimalPlaces": {
+           "type": "exact",
+           "places": 2
+          }
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Waiting on vacuum (PB)",
+        "description": "Files the next VACUUM can delete.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 4,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_tt",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_storage_cat",
+         "fields": [
+          {
+           "name": "sum(time_travel_pb)",
+           "expression": "SUM(`time_travel_pb`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(time_travel_pb)",
+         "displayName": "Time travel (PB)",
+         "format": {
+          "type": "number",
+          "decimalPlaces": {
+           "type": "exact",
+           "places": 2
+          }
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Time travel (PB)",
+        "description": "Older files kept for time travel.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 4,
+      "y": 4,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_other_pb",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_storage_cat",
+         "fields": [
+          {
+           "name": "sum(other_pb)",
+           "expression": "SUM(`other_pb`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(other_pb)",
+         "displayName": "Other (PB)",
+         "format": {
+          "type": "number",
+          "decimalPlaces": {
+           "type": "exact",
+           "places": 2
+          }
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Other (PB)",
+        "description": "Includes the transaction log.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 4,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_dropped",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_dropped",
+         "fields": [
+          {
+           "name": "sum(dropped_pb)",
+           "expression": "SUM(`dropped_pb`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(dropped_pb)",
+         "displayName": "Dropped, not cleaned up (PB)",
+         "format": {
+          "type": "number",
+          "decimalPlaces": {
+           "type": "exact",
+           "places": 2
+          }
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Dropped, not cleaned up (PB)",
+        "description": "Purged after the recovery period.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 7,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_cover",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_storage_cat",
+         "fields": [
+          {
+           "name": "measure(Tables with full storage metrics)",
+           "expression": "MEASURE(`Tables with full storage metrics`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "measure(Tables with full storage metrics)",
+         "displayName": "Tables with full storage metrics",
+         "format": {
+          "type": "number-percent",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 0
+          }
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tables with full storage metrics",
+        "description": "Overhead covers only these tables.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 4,
+      "y": 7,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_asof",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_storage_cat",
+         "fields": [
+          {
+           "name": "max(snapshot_date)",
+           "expression": "MAX(`snapshot_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "max(snapshot_date)",
+         "displayName": "Snapshot date"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Snapshot date",
+        "description": "Date of the snapshot every page uses.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 7,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_review",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_review",
+         "fields": [
+          {
+           "name": "table_full_name",
+           "expression": "`table_full_name`"
+          },
+          {
+           "name": "table_owner",
+           "expression": "`table_owner`"
+          },
+          {
+           "name": "recommended_action",
+           "expression": "`recommended_action`"
+          },
+          {
+           "name": "impact_tb",
+           "expression": "`impact_tb`"
+          },
+          {
+           "name": "live_tb",
+           "expression": "`live_tb`"
+          },
+          {
+           "name": "time_travel_tb",
+           "expression": "`time_travel_tb`"
+          },
+          {
+           "name": "other_tb",
+           "expression": "`other_tb`"
+          },
+          {
+           "name": "vacuumable_tb",
+           "expression": "`vacuumable_tb`"
+          },
+          {
+           "name": "time_travel_x_live",
+           "expression": "`time_travel_x_live`"
+          },
+          {
+           "name": "po_share",
+           "expression": "`po_share`"
+          },
+          {
+           "name": "po_status",
+           "expression": "`po_status`"
+          },
+          {
+           "name": "metric_type",
+           "expression": "`metric_type`"
+          },
+          {
+           "name": "shallow_clones",
+           "expression": "`shallow_clones`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "table_full_name",
+          "displayName": "Table",
+          "headerTooltip": "Full table name, as catalog.schema.table."
+         },
+         {
+          "fieldName": "table_owner",
+          "displayName": "Owner",
+          "headerTooltip": "Owner of the table in Unity Catalog."
+         },
+         {
+          "fieldName": "recommended_action",
+          "displayName": "Recommended action",
+          "headerTooltip": "The first rule that fits the table. The rules are listed below the table."
+         },
+         {
+          "fieldName": "impact_tb",
+          "displayName": "Impact (TB)",
+          "headerTooltip": "Storage the action could free, from waiting on vacuum, other storage or time travel depending on the action.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "live_tb",
+          "displayName": "Live (TB)",
+          "headerTooltip": "Data in the current version of the table.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "time_travel_tb",
+          "displayName": "Time travel (TB)",
+          "headerTooltip": "Files from older table versions, kept for time travel until the retention period ends.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "other_tb",
+          "displayName": "Other (TB)",
+          "headerTooltip": "Total stored minus live data, time travel and waiting on vacuum. Includes the transaction log.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "vacuumable_tb",
+          "displayName": "Waiting on vacuum (TB)",
+          "headerTooltip": "Files past the retention period that the next VACUUM can delete.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "time_travel_x_live",
+          "displayName": "Time travel vs live (x)",
+          "headerTooltip": "Time travel divided by live data, or how many full copies of the table time travel holds."
+         },
+         {
+          "fieldName": "po_share",
+          "displayName": "PO clustering share of time travel",
+          "headerTooltip": "Data PO clustering replaced in the last 7 days divided by time travel. Assumes 7-day file retention, so the share reads low on tables that keep files longer.",
+          "format": {
+           "type": "number-percent",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 0
+           }
+          }
+         },
+         {
+          "fieldName": "po_status",
+          "displayName": "PO",
+          "headerTooltip": "Whether predictive optimization is on for the table."
+         },
+         {
+          "fieldName": "metric_type",
+          "displayName": "Metric type",
+          "headerTooltip": "CALCULATED readings are measured from the table files. ESTIMATED readings are estimates and can be off."
+         },
+         {
+          "fieldName": "shallow_clones",
+          "displayName": "Shallow clones",
+          "headerTooltip": "Shallow clones of the table that still exist."
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tables to review",
+        "description": "Tables with the most storage an action could free come first, and Monitor rows come last.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 10,
+      "width": 12,
+      "height": 8
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_rules",
+      "multilineTextboxSpec": {
+       "lines": [
+        "### How actions are picked\n\nEach table with at least \"Minimum overhead (TB)\" of overhead gets the first action that fits. Change the thresholds in quotes in the filter panel.\n\n1. Run VACUUM, or turn PO on. Waiting on vacuum is at least \"Vacuum backlog (TB)\", and PO is off or hasn't vacuumed the table in 7 days.\n2. Drop shallow clones you don't need, then run VACUUM FULL. The table has shallow clones and steady other storage. VACUUM keeps files that a shallow clone still uses.\n3. Run VACUUM FULL after the dropped clone can no longer be undropped. The table has steady other storage and the table's shallow clones were dropped in the last 30 days. Dropped tables can be undropped for 7 days by default, or up to 30 days if the catalog or schema is set longer.\n4. Run VACUUM FULL, then check whether other storage drops. The table has steady other storage and no shallow clones. VACUUM FULL also removes files in the table directory that the table doesn't reference.\n5. Check how the job writes this table. Time travel is at least 3 times live data, and less than 50% of it comes from PO clustering.\n6. Check how the job writes this table and the clustering keys. At least 50% of time travel comes from PO clustering, and PO clustering rewrote far more than the table grew, using the same test as the PO health page.\n7. Check the table's retention. Time travel is at least as large as live data. Databricks recommends keeping retention at 7 days or more.\n\nRules 5 to 7 also need at least \"Minimum overhead (TB)\" of time travel. The PO clustering share compares 7 days of PO clustering with time travel, so it assumes 7-day file retention and reads low on tables that keep files longer.\n\nEverything else is Monitor. Steady other storage means at least 20 TB and 25% of live data on every CALCULATED reading in the last 30 days, with at least 3 readings."
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 18,
+      "width": 12,
+      "height": 8
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_growth",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_growth",
+         "fields": [
+          {
+           "name": "table_full_name",
+           "expression": "`table_full_name`"
+          },
+          {
+           "name": "table_owner",
+           "expression": "`table_owner`"
+          },
+          {
+           "name": "live_tb",
+           "expression": "`live_tb`"
+          },
+          {
+           "name": "growth_30d_tb",
+           "expression": "`growth_30d_tb`"
+          },
+          {
+           "name": "growth_90d_tb",
+           "expression": "`growth_90d_tb`"
+          },
+          {
+           "name": "new_in_90d",
+           "expression": "`new_in_90d`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "table_full_name",
+          "displayName": "Table",
+          "headerTooltip": "Full table name, as catalog.schema.table."
+         },
+         {
+          "fieldName": "table_owner",
+          "displayName": "Owner",
+          "headerTooltip": "Owner of the table in Unity Catalog."
+         },
+         {
+          "fieldName": "live_tb",
+          "displayName": "Live (TB)",
+          "headerTooltip": "Data in the current version of the table.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "growth_30d_tb",
+          "displayName": "Growth, 30 days (TB)",
+          "headerTooltip": "Change in live data since the snapshot 30 days ago.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "growth_90d_tb",
+          "displayName": "Growth, 90 days (TB)",
+          "headerTooltip": "Change in live data since the snapshot 90 days ago.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "new_in_90d",
+          "displayName": "New in 90 days",
+          "headerTooltip": "Yes when the table didn't exist 90 days ago."
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Fastest growing tables",
+        "description": "Tables with the largest growth in live data.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 26,
+      "width": 8,
+      "height": 7
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_weekly_tables",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_weekly",
+         "fields": [
+          {
+           "name": "week_ending",
+           "expression": "`week_ending`"
+          },
+          {
+           "name": "sum(tables)",
+           "expression": "SUM(`tables`)"
+          },
+          {
+           "name": "sum(tables_full)",
+           "expression": "SUM(`tables_full`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "line",
+       "encodings": {
+        "x": {
+         "fieldName": "week_ending",
+         "scale": {
+          "type": "temporal"
+         },
+         "displayName": "Last snapshot of the week"
+        },
+        "y": {
+         "scale": {
+          "type": "quantitative"
+         },
+         "fields": [
+          {
+           "fieldName": "sum(tables)",
+           "displayName": "All tables"
+          },
+          {
+           "fieldName": "sum(tables_full)",
+           "displayName": "With full storage metrics"
+          }
+         ],
+         "axis": {
+          "title": "Tables"
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tables measured, weekly",
+        "description": "Tells new tables from growth.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 26,
+      "width": 4,
+      "height": 7
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_other",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_unlabeled",
+         "fields": [
+          {
+           "name": "table_full_name",
+           "expression": "`table_full_name`"
+          },
+          {
+           "name": "table_owner",
+           "expression": "`table_owner`"
+          },
+          {
+           "name": "live_tb",
+           "expression": "`live_tb`"
+          },
+          {
+           "name": "other_tb",
+           "expression": "`other_tb`"
+          },
+          {
+           "name": "other_files",
+           "expression": "`other_files`"
+          },
+          {
+           "name": "avg_other_file_mb",
+           "expression": "`avg_other_file_mb`"
+          },
+          {
+           "name": "metric_type",
+           "expression": "`metric_type`"
+          },
+          {
+           "name": "shallow_clones",
+           "expression": "`shallow_clones`"
+          },
+          {
+           "name": "dropped_clones",
+           "expression": "`dropped_clones`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "table_full_name",
+          "displayName": "Table",
+          "headerTooltip": "Full table name, as catalog.schema.table."
+         },
+         {
+          "fieldName": "table_owner",
+          "displayName": "Owner",
+          "headerTooltip": "Owner of the table in Unity Catalog."
+         },
+         {
+          "fieldName": "live_tb",
+          "displayName": "Live (TB)",
+          "headerTooltip": "Data in the current version of the table.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "other_tb",
+          "displayName": "Other (TB)",
+          "headerTooltip": "Total stored minus live data, time travel and waiting on vacuum. Includes the transaction log.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "other_files",
+          "displayName": "Other files",
+          "headerTooltip": "Number of files counted in other storage."
+         },
+         {
+          "fieldName": "avg_other_file_mb",
+          "displayName": "Average file (MB)",
+          "headerTooltip": "Other storage divided by other files."
+         },
+         {
+          "fieldName": "metric_type",
+          "displayName": "Metric type",
+          "headerTooltip": "CALCULATED readings are measured from the table files. ESTIMATED readings are estimates and can be off."
+         },
+         {
+          "fieldName": "shallow_clones",
+          "displayName": "Shallow clones",
+          "headerTooltip": "Shallow clones of the table that still exist."
+         },
+         {
+          "fieldName": "dropped_clones",
+          "displayName": "Recently dropped clones",
+          "headerTooltip": "Shallow clones of the table dropped recently. VACUUM FULL can clear the clone files after the 7-day undrop window."
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Other storage by table",
+        "description": "Storage that isn't live data, time travel or waiting on vacuum. Check for shallow clones first.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 33,
+      "width": 12,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "p2_clones",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_clones",
+         "fields": [
+          {
+           "name": "source_full_name",
+           "expression": "`source_full_name`"
+          },
+          {
+           "name": "source_owner",
+           "expression": "`source_owner`"
+          },
+          {
+           "name": "clone_full_name",
+           "expression": "`clone_full_name`"
+          },
+          {
+           "name": "clone_owner",
+           "expression": "`clone_owner`"
+          },
+          {
+           "name": "clone_created",
+           "expression": "`clone_created`"
+          },
+          {
+           "name": "clone_status",
+           "expression": "`clone_status`"
+          },
+          {
+           "name": "next_step",
+           "expression": "`next_step`"
+          },
+          {
+           "name": "source_other_tb",
+           "expression": "`source_other_tb`"
+          },
+          {
+           "name": "source_live_tb",
+           "expression": "`source_live_tb`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "source_full_name",
+          "displayName": "Source table",
+          "headerTooltip": "Table the shallow clone was made from."
+         },
+         {
+          "fieldName": "source_owner",
+          "displayName": "Source owner",
+          "headerTooltip": "Owner of the source table."
+         },
+         {
+          "fieldName": "clone_full_name",
+          "displayName": "Shallow clone",
+          "headerTooltip": "Name of the shallow clone, or the clone table ID when the name isn't available."
+         },
+         {
+          "fieldName": "clone_owner",
+          "displayName": "Clone owner",
+          "headerTooltip": "Owner of the shallow clone. Ask the clone owner if the clone is still needed."
+         },
+         {
+          "fieldName": "clone_created",
+          "displayName": "Clone created",
+          "headerTooltip": "Date the shallow clone was created."
+         },
+         {
+          "fieldName": "clone_status",
+          "displayName": "Clone status",
+          "headerTooltip": "Exists, or the date the shallow clone was dropped."
+         },
+         {
+          "fieldName": "next_step",
+          "displayName": "Next step",
+          "headerTooltip": "What to do next for the shallow clone."
+         },
+         {
+          "fieldName": "source_other_tb",
+          "displayName": "Source other (TB)",
+          "headerTooltip": "Other storage on the source table.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "source_live_tb",
+          "displayName": "Source live (TB)",
+          "headerTooltip": "Live data on the source table.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Shallow clones of tables with other storage",
+        "description": "A shallow clone keeps the source table's old files from being deleted, so drop the clones that aren't needed.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 39,
+      "width": 12,
+      "height": 6
+     }
+    }
+   ]
+  },
+  {
+   "name": "po_health",
+   "displayName": "PO health",
+   "pageType": "PAGE_TYPE_CANVAS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "p3_title",
+      "multilineTextboxSpec": {
+       "lines": [
+        "## Predictive Optimization"
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 12,
+      "height": 1
+     }
+    },
+    {
+     "widget": {
+      "name": "p3_sub",
+      "multilineTextboxSpec": {
+       "lines": [
+        "Daily PO activity, PO clustering rewrites, statistics, and operations to follow up on."
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 1,
+      "width": 8,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p3_catalog",
+      "queries": [
+       {
+        "name": "q_ds_po_daily",
+        "query": {
+         "datasetName": "ds_po_daily",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "q_ds_po_failures",
+        "query": {
+         "datasetName": "ds_po_failures",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "q_ds_cluster_bursts",
+        "query": {
+         "datasetName": "ds_cluster_bursts",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "q_ds_cluster_effort",
+        "query": {
+         "datasetName": "ds_cluster_effort",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "q_ds_analyze_weekly",
+        "query": {
+         "datasetName": "ds_analyze_weekly",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "q_ds_analyze_tables",
+        "query": {
+         "datasetName": "ds_analyze_tables",
+         "fields": [
+          {
+           "name": "catalog_name",
+           "expression": "`catalog_name`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_po_daily"
+         },
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_po_failures"
+         },
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_cluster_bursts"
+         },
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_cluster_effort"
+         },
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_analyze_weekly"
+         },
+         {
+          "fieldName": "catalog_name",
+          "displayName": "Catalog",
+          "queryName": "q_ds_analyze_tables"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Catalog",
+        "description": "Show only tables in the selected catalogs.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 1,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "p3_daily",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_po_daily",
+         "fields": [
+          {
+           "name": "day",
+           "expression": "`day`"
+          },
+          {
+           "name": "sum(tables)",
+           "expression": "SUM(`tables`)"
+          },
+          {
+           "name": "operation",
+           "expression": "`operation`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "line",
+       "encodings": {
+        "x": {
+         "fieldName": "day",
+         "scale": {
+          "type": "temporal"
+         },
+         "displayName": "Day"
+        },
+        "y": {
+         "fieldName": "sum(tables)",
+         "displayName": "Tables",
+         "scale": {
+          "type": "quantitative"
+         },
+         "axis": {
+          "title": "Tables"
+         }
+        },
+        "color": {
+         "fieldName": "operation",
+         "scale": {
+          "type": "categorical",
+          "mappings": [
+           {
+            "value": "Clustering",
+            "color": "#1D566B"
+           },
+           {
+            "value": "Compaction",
+            "color": "#2272B4"
+           },
+           {
+            "value": "Vacuum",
+            "color": "#00A972"
+           },
+           {
+            "value": "Analyze",
+            "color": "#FFAB00"
+           },
+           {
+            "value": "Other",
+            "color": "#618794"
+           }
+          ]
+         },
+         "displayName": "Operation"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tables PO maintained, daily",
+        "description": "Tables with a successful PO operation each day, by operation type.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 4,
+      "width": 12,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "p3_fail",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_po_failures",
+         "fields": [
+          {
+           "name": "table_full_name",
+           "expression": "`table_full_name`"
+          },
+          {
+           "name": "table_owner",
+           "expression": "`table_owner`"
+          },
+          {
+           "name": "operation_type",
+           "expression": "`operation_type`"
+          },
+          {
+           "name": "reason",
+           "expression": "`reason`"
+          },
+          {
+           "name": "failures",
+           "expression": "`failures`"
+          },
+          {
+           "name": "first_failure",
+           "expression": "`first_failure`"
+          },
+          {
+           "name": "last_failure",
+           "expression": "`last_failure`"
+          },
+          {
+           "name": "last_success",
+           "expression": "`last_success`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "table_full_name",
+          "displayName": "Table",
+          "headerTooltip": "Full table name, as catalog.schema.table."
+         },
+         {
+          "fieldName": "table_owner",
+          "displayName": "Owner",
+          "headerTooltip": "Owner of the table in Unity Catalog."
+         },
+         {
+          "fieldName": "operation_type",
+          "displayName": "Operation",
+          "headerTooltip": "PO operation type, such as VACUUM, ANALYZE or CLUSTERING."
+         },
+         {
+          "fieldName": "reason",
+          "displayName": "Last failure reason",
+          "headerTooltip": "Reason recorded for the most recent failed run."
+         },
+         {
+          "fieldName": "failures",
+          "displayName": "Failures since last success",
+          "headerTooltip": "Failed runs of the operation since the last successful run, in the last 90 days."
+         },
+         {
+          "fieldName": "first_failure",
+          "displayName": "First failure",
+          "headerTooltip": "Date of the first failure since the last success."
+         },
+         {
+          "fieldName": "last_failure",
+          "displayName": "Last failure",
+          "headerTooltip": "Date of the most recent failure."
+         },
+         {
+          "fieldName": "last_success",
+          "displayName": "Last success",
+          "headerTooltip": "Date of the last successful run of the operation, or none in 90 days."
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "PO operations with no success since a failure",
+        "description": "One row per table and operation, such as VACUUM, with no successful run of that operation since it failed.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 10,
+      "width": 12,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "p3_bursts",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_cluster_bursts",
+         "fields": [
+          {
+           "name": "table_full_name",
+           "expression": "`table_full_name`"
+          },
+          {
+           "name": "table_owner",
+           "expression": "`table_owner`"
+          },
+          {
+           "name": "live_tb",
+           "expression": "`live_tb`"
+          },
+          {
+           "name": "rewrite_date",
+           "expression": "`rewrite_date`"
+          },
+          {
+           "name": "rewritten_tb",
+           "expression": "`rewritten_tb`"
+          },
+          {
+           "name": "largest_earlier_day_tb",
+           "expression": "`largest_earlier_day_tb`"
+          },
+          {
+           "name": "times_largest_earlier_day",
+           "expression": "`times_largest_earlier_day`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "table_full_name",
+          "displayName": "Table",
+          "headerTooltip": "Full table name, as catalog.schema.table."
+         },
+         {
+          "fieldName": "table_owner",
+          "displayName": "Owner",
+          "headerTooltip": "Owner of the table in Unity Catalog."
+         },
+         {
+          "fieldName": "live_tb",
+          "displayName": "Live (TB)",
+          "headerTooltip": "Data in the current version of the table.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "rewrite_date",
+          "displayName": "Date",
+          "headerTooltip": "Day of the rewrite, in UTC."
+         },
+         {
+          "fieldName": "rewritten_tb",
+          "displayName": "Rewritten that day (TB)",
+          "headerTooltip": "Data PO clustering rewrote on the table that day.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "largest_earlier_day_tb",
+          "displayName": "Largest day in the 30 days before (TB)",
+          "headerTooltip": "Most data PO clustering rewrote on the table in one day in the 30 days before.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "times_largest_earlier_day",
+          "displayName": "Times the largest earlier day",
+          "headerTooltip": "Rewritten that day divided by the largest day in the 30 days before."
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Large one-day PO clustering rewrites",
+        "description": "Days PO clustering rewrote much more of a table than on any day in the 30 days before.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 16,
+      "width": 12,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "p3_cluster",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_cluster_effort",
+         "fields": [
+          {
+           "name": "table_full_name",
+           "expression": "`table_full_name`"
+          },
+          {
+           "name": "table_owner",
+           "expression": "`table_owner`"
+          },
+          {
+           "name": "live_tb",
+           "expression": "`live_tb`"
+          },
+          {
+           "name": "growth_tb_30d",
+           "expression": "`growth_tb_30d`"
+          },
+          {
+           "name": "clustered_tb_30d",
+           "expression": "`clustered_tb_30d`"
+          },
+          {
+           "name": "clustered_per_tb_growth",
+           "expression": "`clustered_per_tb_growth`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "table_full_name",
+          "displayName": "Table",
+          "headerTooltip": "Full table name, as catalog.schema.table."
+         },
+         {
+          "fieldName": "table_owner",
+          "displayName": "Owner",
+          "headerTooltip": "Owner of the table in Unity Catalog."
+         },
+         {
+          "fieldName": "live_tb",
+          "displayName": "Live (TB)",
+          "headerTooltip": "Data in the current version of the table.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "growth_tb_30d",
+          "displayName": "Growth, 30 days (TB)",
+          "headerTooltip": "Change in live data since the snapshot 30 days ago.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "clustered_tb_30d",
+          "displayName": "Rewritten by PO clustering, 30 days (TB)",
+          "headerTooltip": "Data PO clustering rewrote on the table in the last 30 days.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "clustered_per_tb_growth",
+          "displayName": "TB rewritten per TB of growth",
+          "headerTooltip": "Data rewritten by PO clustering divided by growth. Blank when the table didn't grow."
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tables where PO clustering rewrites far more than the table grows",
+        "description": "Check how the job writes each table, and that queries filter on the clustering keys.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 22,
+      "width": 12,
+      "height": 7
+     }
+    },
+    {
+     "widget": {
+      "name": "p3_analyze_refresh",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_analyze_weekly",
+         "fields": [
+          {
+           "name": "week_start",
+           "expression": "`week_start`"
+          },
+          {
+           "name": "sum(refresh_tables)",
+           "expression": "SUM(`refresh_tables`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "line",
+       "encodings": {
+        "x": {
+         "fieldName": "week_start",
+         "scale": {
+          "type": "temporal"
+         },
+         "displayName": "Week starting"
+        },
+        "y": {
+         "fieldName": "sum(refresh_tables)",
+         "displayName": "Tables",
+         "scale": {
+          "type": "quantitative"
+         },
+         "axis": {
+          "title": "Tables"
+         }
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tables where PO refreshed statistics, weekly",
+        "description": "Tables where PO collected statistics again after the data changed, for each complete week.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 29,
+      "width": 12,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "p3_analyze",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_analyze_tables",
+         "fields": [
+          {
+           "name": "table_full_name",
+           "expression": "`table_full_name`"
+          },
+          {
+           "name": "table_owner",
+           "expression": "`table_owner`"
+          },
+          {
+           "name": "live_tb",
+           "expression": "`live_tb`"
+          },
+          {
+           "name": "analyze_last_success",
+           "expression": "`analyze_last_success`"
+          },
+          {
+           "name": "analyze_refreshes_90d",
+           "expression": "`analyze_refreshes_90d`"
+          }
+         ],
+         "disaggregated": true
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "table_full_name",
+          "displayName": "Table",
+          "headerTooltip": "Full table name, as catalog.schema.table."
+         },
+         {
+          "fieldName": "table_owner",
+          "displayName": "Owner",
+          "headerTooltip": "Owner of the table in Unity Catalog."
+         },
+         {
+          "fieldName": "live_tb",
+          "displayName": "Live (TB)",
+          "headerTooltip": "Data in the current version of the table.",
+          "format": {
+           "type": "number",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 2
+           }
+          }
+         },
+         {
+          "fieldName": "analyze_last_success",
+          "displayName": "Last successful PO ANALYZE",
+          "headerTooltip": "Date of the last successful PO ANALYZE on the table, or none in 90 days."
+         },
+         {
+          "fieldName": "analyze_refreshes_90d",
+          "displayName": "PO ANALYZE refreshes, 90 days",
+          "headerTooltip": "Successful PO ANALYZE runs that refreshed statistics the table already had. PO refreshes statistics when they go out of date."
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "PO ANALYZE on large tables",
+        "description": "When PO last collected statistics on each large table, and how often PO refreshed them.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 35,
+      "width": 12,
+      "height": 7
+     }
+    },
+    {
+     "widget": {
+      "name": "p3_notes",
+      "multilineTextboxSpec": {
+       "lines": [
+        "### Notes\n\n- PO runs operations only on tables it expects to benefit, so a table can go days without one.\n- PO operations with no success since a failure lists each table and operation where the operation failed at least 7 days ago and hasn't run successfully on that table since. Other PO operations on the table can still run. Most failures clear on the next run, so they don't show here.\n- Large one-day PO clustering rewrites lists days in the last 30 days when PO clustering rewrote at least 5 TB on a table and at least 5 times the most it rewrote on any day in the 30 days before. Regular weekly rewrites, for example after a weekly MERGE, don't show. Use it to line up changes in query times with clustering activity.\n- A refresh collects statistics again after the table's data changes. A table's first PO ANALYZE isn't counted as a refresh.\n- PO ANALYZE on large tables lists tables with PO on and at least \"Large table for ANALYZE (TB)\" of live data. PO also collects statistics when data is written to a managed table, so a table with few PO ANALYZE runs can still have current statistics."
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 42,
+      "width": 12,
+      "height": 7
+     }
+    }
+   ]
+  },
+  {
+   "name": "thresholds",
+   "displayName": "Thresholds",
+   "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "t_review_min_tb",
+      "queries": [
+       {
+        "name": "p_ds_review_review_min_tb",
+        "query": {
+         "datasetName": "ds_review",
+         "parameters": [
+          {
+           "name": "review_min_tb",
+           "keyword": "review_min_tb"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-text-entry",
+       "encodings": {
+        "fields": [
+         {
+          "parameterName": "review_min_tb",
+          "queryName": "p_ds_review_review_min_tb"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Minimum overhead (TB)",
+        "description": "Overhead to get an action.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 1,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "t_vac_min_tb",
+      "queries": [
+       {
+        "name": "p_ds_review_vac_min_tb",
+        "query": {
+         "datasetName": "ds_review",
+         "parameters": [
+          {
+           "name": "vac_min_tb",
+           "keyword": "vac_min_tb"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-text-entry",
+       "encodings": {
+        "fields": [
+         {
+          "parameterName": "vac_min_tb",
+          "queryName": "p_ds_review_vac_min_tb"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Vacuum backlog (TB)",
+        "description": "Flags tables not vacuumed.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 3,
+      "width": 1,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "t_analyze_min_tb",
+      "queries": [
+       {
+        "name": "p_ds_analyze_tables_analyze_min_tb",
+        "query": {
+         "datasetName": "ds_analyze_tables",
+         "parameters": [
+          {
+           "name": "analyze_min_tb",
+           "keyword": "analyze_min_tb"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-text-entry",
+       "encodings": {
+        "fields": [
+         {
+          "parameterName": "analyze_min_tb",
+          "queryName": "p_ds_analyze_tables_analyze_min_tb"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Large table for ANALYZE (TB)",
+        "description": "Tables tracked for ANALYZE.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 6,
+      "width": 1,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "t_cluster_mult",
+      "queries": [
+       {
+        "name": "p_ds_review_cluster_mult",
+        "query": {
+         "datasetName": "ds_review",
+         "parameters": [
+          {
+           "name": "cluster_mult",
+           "keyword": "cluster_mult"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_ds_cluster_effort_cluster_mult",
+        "query": {
+         "datasetName": "ds_cluster_effort",
+         "parameters": [
+          {
+           "name": "cluster_mult",
+           "keyword": "cluster_mult"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-text-entry",
+       "encodings": {
+        "fields": [
+         {
+          "parameterName": "cluster_mult",
+          "queryName": "p_ds_review_cluster_mult"
+         },
+         {
+          "parameterName": "cluster_mult",
+          "queryName": "p_ds_cluster_effort_cluster_mult"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Rewrites per TB growth (x)",
+        "description": "Ratio to list a table.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 9,
+      "width": 1,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "t_cluster_min_tb",
+      "queries": [
+       {
+        "name": "p_ds_review_cluster_min_tb",
+        "query": {
+         "datasetName": "ds_review",
+         "parameters": [
+          {
+           "name": "cluster_min_tb",
+           "keyword": "cluster_min_tb"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "p_ds_cluster_effort_cluster_min_tb",
+        "query": {
+         "datasetName": "ds_cluster_effort",
+         "parameters": [
+          {
+           "name": "cluster_min_tb",
+           "keyword": "cluster_min_tb"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-text-entry",
+       "encodings": {
+        "fields": [
+         {
+          "parameterName": "cluster_min_tb",
+          "queryName": "p_ds_review_cluster_min_tb"
+         },
+         {
+          "parameterName": "cluster_min_tb",
+          "queryName": "p_ds_cluster_effort_cluster_min_tb"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Minimum rewrites (TB)",
+        "description": "PO clustering, last 30 days.",
+        "showDescription": true
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 12,
+      "width": 1,
+      "height": 3
+     }
+    }
+   ]
+  }
+ ],
+ "uiSettings": {
+  "theme": {
+   "canvasBackgroundColor": {
+    "light": "#F9F7F4",
+    "dark": "#0B2026"
+   },
+   "widgetBackgroundColor": {
+    "light": "#FFFFFF",
+    "dark": "#1B3139"
+   },
+   "widgetBorderColor": {
+    "light": "#EEEDE9",
+    "dark": "#2A4550"
+   },
+   "fontColor": {
+    "light": "#11171C",
+    "dark": "#E8ECF0"
+   },
+   "selectionColor": {
+    "light": "#FF3621",
+    "dark": "#FF5F46"
+   },
+   "visualizationColors": [
+    "#FF3621",
+    "#1D566B",
+    "#00A972",
+    "#FFAB00",
+    "#2272B4",
+    "#98102A",
+    "#618794",
+    "#BD89FF"
+   ],
+   "widgetHeaderAlignment": "LEFT",
+   "widgetCornerRadius": 8,
+   "continuousGradient": {
+    "lightMode": {
+     "customSequential": {
+      "start": "#FFE4DF",
+      "end": "#FF3621"
+     }
+    },
+    "darkMode": {
+     "customSequential": {
+      "start": "#3A2A28",
+      "end": "#FF3621"
+     }
+    }
+   },
+   "fontSettings": {
+    "base": {
+     "fontFamily": "DM Sans"
+    },
+    "widgetTitle": {
+     "fontColor": {
+      "light": "#1B3139",
+      "dark": "#F9F7F4"
+     },
+     "fontWeight": 600
+    }
+   }
+  },
+  "applyModeEnabled": false
+ }
+}

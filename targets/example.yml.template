@@ -1,0 +1,16 @@
+# Copy this file to targets/<name>.yml and fill it in. Git ignores targets/*.yml.
+# Deploy with: databricks bundle deploy -t <target> --profile <cli profile>
+targets:
+  prod:
+    mode: production
+    workspace:
+      host: https://<workspace host>
+      # The deploying identity's own folder. Avoid /Workspace/Shared, which every user can edit.
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      warehouse_id: <warehouse id>
+      dashboard_folder: /Workspace/Users/${workspace.current_user.userName}/storage-po-dashboard
+      viewer_group: admins
+      # true shares one set of results with every viewer, run as the identity that deploys.
+      # Deploy as a service principal so the dashboard doesn't depend on a person's access.
+      embed_credentials: true

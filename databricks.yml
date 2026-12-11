@@ -1,0 +1,28 @@
+# Storage and Predictive Optimization (PO) dashboard.
+# It reads only the system.storage tables, so it needs no catalog, schema or table of its own.
+# Put the targets for a specific workspace in targets/<name>.yml. Git ignores those files, so each
+# deployment keeps its own hosts and warehouse IDs out of the repo. See targets/example.yml.template.
+bundle:
+  name: storage_po_dashboard
+
+include:
+  - resources/*.yml
+  - targets/*.yml
+
+variables:
+  warehouse_id:
+    description: SQL warehouse that runs the dashboard queries. A small serverless warehouse with a short auto-stop is enough.
+  dashboard_folder:
+    description: Workspace folder the dashboard is created in. The default is the bundle's own folder under the deploying identity, which other users can't edit. Avoid /Workspace/Shared, which every user can edit.
+    default: ${workspace.resource_path}
+  viewer_group:
+    description: Group that can view and refresh the dashboard.
+    default: admins
+  embed_credentials:
+    description: true runs every viewer's queries as the identity that deploys the bundle. false runs them as each viewer, who then needs SELECT on the system tables.
+    default: false
+
+targets:
+  dev:
+    mode: development
+    default: true
