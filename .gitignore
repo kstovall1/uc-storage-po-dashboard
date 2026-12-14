@@ -1,5 +1,6 @@
 .databricks/
 __pycache__/
-tests/
+tests/*
+!tests/test_*.py
 targets/*.yml
 .DS_Store

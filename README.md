@@ -18,7 +18,7 @@ Five thresholds are dashboard parameters with a text box in the filter panel, so
 
 ## Requirements
 
-- SELECT on both system tables for whoever the queries run as. With `embed_credentials: true` that's the identity that deploys the bundle. With `false` every viewer needs the grants.
+- SELECT on both system tables for whoever the queries run as. With `embed_credentials: true` that's the identity that deploys the bundle, and viewers can see the table names, owners and storage metrics that identity can access. With `false` every viewer needs the grants.
 - Total, time travel and vacuumable bytes need the account to have full storage metrics. Without them, only live data shows and the overhead widgets stay empty. This query shows how many tables have them:
 
   ```sql
@@ -33,11 +33,20 @@ Five thresholds are dashboard parameters with a text box in the filter panel, so
 
 ```bash
 python3 build.py                                           # writes dashboards/storage_po.lvdash.json
-python3 build.py --test --profile <profile> --warehouse <id>         # also runs every dataset query
-python3 build.py --test-params --profile <profile> --warehouse <id>  # runs each query with its parameters bound
+python3 build.py --test-params --profile <profile> --warehouse <id>  # runs each query with its parameters bound and prints timings
 ```
 
+`--test` remains an alias for `--test-params`.
+
 Edit `build.py`, not the JSON. The JSON is generated, and the bundle deploys it.
+
+Offline regression checks use only the Python standard library and do not access a workspace.
+
+```bash
+python3 -I -m unittest discover -s tests -v
+```
+
+These checks cover the generated dashboard, query guardrails, parameters, widgets and layout. They do not execute SQL. Run `--test-params` on your selected warehouse before deploying SQL changes.
 
 ## Deploy
 
@@ -51,6 +60,12 @@ Edit `build.py`, not the JSON. The JSON is generated, and the bundle deploys it.
 3. With `embed_credentials: true`, the dashboard runs every viewer's queries as the identity that deployed it. Deploy as a service principal, so the dashboard doesn't depend on one person's access.
 
 The `dev` target in `databricks.yml` uses development mode, so the dashboard name gets a `[dev <user>]` prefix.
+
+## Update an existing deployment
+
+Merge the template changes into your checkout without replacing your local `targets/*.yml` files. Keep the existing bundle name, target, deploying identity and target settings to update the same deployment. Regenerate the dashboard, test its queries, then validate and deploy with the commands above.
+
+Existing workspace dashboards are unchanged until the bundle is redeployed. See [changes.md](changes.md) for a short summary of the corrections.
 
 ## Scheduled refresh
 
@@ -66,13 +81,13 @@ The refresh fills the dashboard's 24-hour result cache. With `embed_credentials:
 
 ## Cost
 
-The source tables update once a day, so refreshing more than daily adds cost without new data. A refresh runs 15 small queries. Most filter to the latest snapshot, and none reads more than 120 days. On Dec 7 in a test account with about 532,000 tables, the 16 queries took 4.5 to 10.6 seconds each on a Small serverless warehouse, about 2 minutes in total, and most of that was query compilation on the system tables. If the warehouse isn't already running, the refresh also keeps it up until auto-stop.
+The source tables update once a day, so refreshing more than daily adds cost without new data. A refresh runs 15 queries. Most filter to the latest snapshot, and none reads more than 120 days. Runtime depends on the number of tables in the metastore, so measure it on your warehouse with `python3 build.py --test-params --profile <profile> --warehouse <id>`. If the warehouse isn't already running, a refresh also keeps it up until auto-stop.
 
 ## What it doesn't cover
 
 - External and Hive metastore tables
 - Old S3 object versions and the AWS bill
-- Table settings like retention and clustering keys (planned from a weekly crawler run)
+- Table settings like retention and clustering keys
 - How each table is written (overwrite, append or merge), which needs `DESCRIBE HISTORY`
 
 Storage values are estimates where `metric_type` is ESTIMATED, and the dashboard uses the latest complete daily snapshot.

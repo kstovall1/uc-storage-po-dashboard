@@ -3,9 +3,10 @@
 
 Usage
   python3 build.py                                     write dashboards/storage_po.lvdash.json
-  python3 build.py --test --profile P --warehouse W    also run every dataset query and print timings
   python3 build.py --test-params --profile P --warehouse W
                                                        run each query with its dashboard parameters bound
+                                                       and print row counts and timings
+  --test is an alias for --test-params.
   Add --only ds_a,ds_b to test only some datasets.
 
 Every query reads only the system.storage tables. Nothing here writes to a workspace.
@@ -14,6 +15,7 @@ Every query reads only the system.storage tables. Nothing here writes to a works
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -116,7 +118,7 @@ def growth(n_alias, b_alias, days):
 
 def not_clone(alias="t"):
     """Shallow clones report the source table's files as their own live data, so storage totals and lists leave them
-    out. clone_details only started filling in during November, so any table marked as a clone in the last 120 days
+    out. clone_details is not filled in on every snapshot, so any table marked as a clone in the last 120 days
     is left out on every date."""
     a = f"{alias}." if alias else ""
     return (f"{a}table_id NOT IN (SELECT table_id FROM {{{{TM}}}} WHERE clone_details.type = 'SHALLOW_CLONE' "
@@ -142,7 +144,7 @@ snap AS (
     CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END AS overhead_bytes,
     CASE WHEN t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes END AS other_bytes
   FROM {{{{TM}}}} t JOIN latest l ON t.snapshot_date = l.d
-  WHERE t.table_dropped_time IS NULL AND t.total_bytes IS NOT NULL
+  WHERE t.table_dropped_time IS NULL AND t.total_bytes IS NOT NULL AND {not_clone()}
     AND CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END >= {{{{REVIEW_MIN_TB}}}} * 1e12
 ),
 steady AS (
@@ -160,7 +162,6 @@ po AS (
   SELECT table_id,
     sum(CASE WHEN operation_type = 'CLUSTERING' AND start_time >= date_sub(current_date(), 7)
              THEN CAST(operation_metrics['amount_of_data_removed_bytes'] AS DOUBLE) END) AS po_cluster_removed_7d,
-    max(CASE WHEN operation_type = 'VACUUM' THEN 1 ELSE 0 END) AS po_vacuumed_30d,
     max(CASE WHEN operation_type = 'VACUUM' THEN start_time END) AS last_po_vacuum
   FROM {{{{PO}}}}
   WHERE start_time >= date_sub(current_date(), 30) AND operation_status = 'SUCCESSFUL'
@@ -175,7 +176,7 @@ cl30 AS (
 ),
 {baseline('b30', 30)},
 j AS (
-  SELECT s.*, coalesce(p.po_vacuumed_30d, 0) AS po_vac, p.last_po_vacuum,
+  SELECT s.*, p.last_po_vacuum,
     {cluster_flag('coalesce(c30.clustered_30d, 0)', growth('s', 'b30', 30), 's.active_bytes')} AS cluster_heavy,
     least(coalesce(try_divide(p.po_cluster_removed_7d, s.time_travel_bytes), 0), 1) AS po_share,
     coalesce(st.calc_readings, 0) >= {{{{OTHER_MIN_READINGS}}}} AND coalesce(st.min_other, 0) >= {{{{OTHER_MIN_TB}}}} * 1e12
@@ -212,7 +213,7 @@ REVIEW_SELECT = """SELECT table_full_name, catalog_name, schema_name, table_owne
                      ELSE 'Turn PO on, or run VACUUM' END
     WHEN 2 THEN 'Drop shallow clones you don\\'t need, then run VACUUM FULL'
     WHEN 3 THEN concat('Run VACUUM FULL after ', CAST(date_add(CAST(last_clone_dropped AS DATE), 7) AS STRING),
-                       ', when the dropped shallow clone can no longer be undropped (7 days by default)')
+                       ', when the dropped shallow clone can no longer be undropped (7 days)')
     WHEN 4 THEN 'Run VACUUM FULL, then check whether other storage drops'
     WHEN 5 THEN 'Check how the job writes this table. Write only the changed data, for example MERGE with deletion vectors or replaceWhere, instead of replacing the whole table'
     WHEN 6 THEN 'Check how the job writes this table, and that queries filter on the clustering keys'
@@ -246,6 +247,8 @@ SELECT t.catalog_name,
   CASE WHEN sum(count(t.total_bytes)) OVER () > 0
        THEN round(sum(coalesce(t.total_bytes, t.active_bytes)) / 1e12, 3) END AS total_tb,
   round(sum(CASE WHEN t.total_bytes IS NOT NULL THEN t.active_bytes END) / 1e12, 3) AS live_measured_tb,
+  sum(CASE WHEN t.total_bytes IS NOT NULL THEN t.active_bytes END) AS live_measured_bytes,
+  sum(CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END) AS overhead_bytes,
   round(sum(CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END) / 1e12, 3) AS overhead_tb,
   round(try_divide(sum(CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END),
                    sum(CASE WHEN t.total_bytes IS NOT NULL THEN t.active_bytes END)), 3) AS overhead_vs_live,
@@ -263,10 +266,10 @@ GROUP BY t.catalog_name
 ORDER BY live_tb DESC""",
     "columns": [{"displayName": "Overhead vs live",
                  "description": "Overhead divided by live data, for tables with full storage metrics",
-                 "expression": "SUM(`overhead_tb`) / SUM(`live_measured_tb`)"},
+                 "expression": "try_divide(SUM(`overhead_bytes`), SUM(`live_measured_bytes`))"},
                 {"displayName": "Tables with full storage metrics",
                  "description": "Share of tables with total, time travel and waiting on vacuum bytes",
-                 "expression": "SUM(`tables_measured`) / SUM(`tables`)"}],
+                 "expression": "try_divide(SUM(`tables_measured`), SUM(`tables`))"}],
 }
 
 DATASETS["ds_dropped"] = {
@@ -286,7 +289,7 @@ DATASETS["ds_weekly"] = {
   SELECT snapshot_date,
     sum(active_bytes) AS a, sum(time_travel_bytes) AS tt, sum(vacuumable_bytes) AS v,
     sum(CASE WHEN total_bytes - active_bytes - time_travel_bytes - vacuumable_bytes < 0 THEN 0 ELSE total_bytes - active_bytes - time_travel_bytes - vacuumable_bytes END) AS o,
-    count(total_bytes) / count(*) AS full_share,
+    try_divide(count(total_bytes), count(*)) AS full_share,
     count(*) AS n, count(total_bytes) AS m
   FROM {{{{TM}}}}
   WHERE snapshot_date >= date_sub(current_date(), 91) AND snapshot_date < current_date()
@@ -307,7 +310,7 @@ ORDER BY week_ending""",
 DATASETS["ds_po_summary"] = {
     "displayName": "PO activity, last 7 days",
     "sql": """SELECT count(DISTINCT CASE WHEN operation_status = 'SUCCESSFUL' THEN table_id END) AS tables_maintained,
-  count_if(operation_status = 'SUCCESSFUL') / count(*) AS success_share,
+  try_divide(count_if(operation_status = 'SUCCESSFUL'), count(*)) AS success_share,
   sum(CASE WHEN operation_type = 'VACUUM' AND operation_status = 'SUCCESSFUL'
            THEN CAST(operation_metrics['amount_of_data_deleted_bytes'] AS DOUBLE) END) / 1e12 AS vacuum_deleted_tb
 FROM {{PO}}
@@ -357,8 +360,8 @@ SELECT table_full_name, catalog_name, schema_name, table_owner,
   CASE WHEN new_90d THEN 'Yes' ELSE 'No' END AS new_in_90d
 FROM g
 WHERE growth_30d > 0 OR growth_90d > 0
-ORDER BY growth_30d DESC NULLS LAST
-LIMIT 500""",
+QUALIFY row_number() OVER (PARTITION BY catalog_name ORDER BY growth_30d DESC NULLS LAST) <= 500
+ORDER BY growth_30d DESC NULLS LAST""",
 }
 
 DATASETS["ds_unlabeled"] = {
@@ -376,10 +379,12 @@ SELECT {full('t')} AS table_full_name, t.catalog_name, t.schema_name, t.table_ow
   coalesce(c.dropped_clones, 0) AS dropped_clones
 FROM {{{{TM}}}} t JOIN latest l ON t.snapshot_date = l.d
 LEFT JOIN clones c ON t.table_id = c.parent_id
-WHERE t.table_dropped_time IS NULL
+WHERE t.table_dropped_time IS NULL AND {not_clone()}
   AND t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes >= {{{{UNLABELED_MIN_TB}}}} * 1e12
-ORDER BY other_tb DESC
-LIMIT 200""",
+QUALIFY row_number() OVER (
+  PARTITION BY t.catalog_name
+  ORDER BY t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes DESC) <= 200
+ORDER BY other_tb DESC""",
 }
 
 DATASETS["ds_clones"] = {
@@ -419,7 +424,7 @@ now_ AS (
 ),
 {baseline('then_', 30)},
 cl AS (
-  SELECT table_id, count(*) AS runs_30d, sum({CLUSTERED_BYTES}) AS clustered_bytes
+  SELECT table_id, sum({CLUSTERED_BYTES}) AS clustered_bytes
   FROM {{{{PO}}}}
   WHERE operation_type = 'CLUSTERING' AND operation_status = 'SUCCESSFUL'
     AND start_time >= date_sub(current_date(), 30)
@@ -476,10 +481,10 @@ WHERE f.first_failure < date_sub(current_date(), {{{{FAIL_DAYS}}}})
 ORDER BY v.active_bytes DESC""",
 }
 
-# PO records staleness_percentage_reduced as 100 when it collects statistics on a table that had none,
-# and 10 when it refreshes statistics the table already had, so the value labels the run type.
+# A successful PO ANALYZE that records staleness_percentage_reduced = 100 collected statistics
+# for the first time. Any other successful run refreshed statistics the table already had.
 ANALYZE_RUN_TYPE = """CASE WHEN operation_status <> 'SUCCESSFUL' THEN 'Failed'
-       WHEN operation_metrics['staleness_percentage_reduced'] = '100' THEN 'First collection'
+       WHEN try_cast(operation_metrics['staleness_percentage_reduced'] AS DOUBLE) >= 100 THEN 'First collection'
        ELSE 'Refresh' END"""
 
 DATASETS["ds_analyze_weekly"] = {
@@ -562,10 +567,10 @@ SELECT v.table_full_name, v.catalog_name, v.schema_name, v.table_owner,
   b.day AS rewrite_date,
   round(b.rewritten / 1e12, 2) AS rewritten_tb,
   round(e.largest_earlier_day / 1e12, 2) AS largest_earlier_day_tb,
-  round(b.rewritten / e.largest_earlier_day, 0) AS times_largest_earlier_day
-FROM big b JOIN earlier e ON b.table_id = e.table_id AND b.day = e.day
+  round(try_divide(b.rewritten, e.largest_earlier_day), 0) AS times_largest_earlier_day
+FROM big b LEFT JOIN earlier e ON b.table_id = e.table_id AND b.day = e.day
 JOIN live v ON b.table_id = v.table_id
-WHERE e.largest_earlier_day > 0 AND b.rewritten >= {{{{BURST_MULT}}}} * e.largest_earlier_day
+WHERE coalesce(e.largest_earlier_day, 0) = 0 OR b.rewritten >= {{{{BURST_MULT}}}} * e.largest_earlier_day
 ORDER BY b.day DESC, b.rewritten DESC""",
 }
 
@@ -877,9 +882,9 @@ def po_notes_text():
         f"at least {v['FAIL_DAYS']} days ago and hasn't run successfully on that table since. Other PO operations on "
         "the table can still run. Most failures clear on the next run, so they don't show here.\n"
         f"- Large one-day PO clustering rewrites lists days in the last 30 days when PO clustering rewrote at least "
-        f"{v['BURST_MIN_TB']} TB on a table and at least {v['BURST_MULT']} times the most it rewrote on any day in the "
-        "30 days before. Regular weekly rewrites, for example after a weekly MERGE, don't show. Use it to line up "
-        "changes in query times with clustering activity.\n"
+        f"{v['BURST_MIN_TB']} TB on a table. It includes days at least {v['BURST_MULT']} times the largest rewrite in "
+        "the 30 days before, and days with no earlier clustering in that window. Earlier runs provide the baseline "
+        "for recurring rewrites, such as a weekly MERGE. Use it to line up changes in query times with clustering activity.\n"
         "- A refresh collects statistics again after the table's data changes. A table's first PO ANALYZE isn't "
         "counted as a refresh.\n"
         f"- PO ANALYZE on large tables lists tables with PO on and at least {f['ANALYZE_MIN_TB']} of live data. PO "
@@ -902,7 +907,7 @@ def rules_text():
         "storage. VACUUM keeps files that a shallow clone still uses.\n"
         "3. Run VACUUM FULL after the dropped clone can no longer be undropped. The table has steady other storage and "
         f"the table's shallow clones were dropped in the last {v['CLONE_DROPPED_DAYS']} days. Dropped tables can be "
-        "undropped for 7 days by default, or up to 30 days if the catalog or schema is set longer.\n"
+        "undropped for 7 days.\n"
         "4. Run VACUUM FULL, then check whether other storage drops. The table has steady other storage and no "
         "shallow clones. VACUUM FULL also removes files in the table directory that the table doesn't reference.\n"
         f"5. Check how the job writes this table. Time travel is at least {v['TT_MULT']} times live data, and less "
@@ -963,7 +968,7 @@ def build_dashboard(target):
         counter("p1_po_success", "ds_po_summary", "sum(success_share)", "SUM(`success_share`)",
                 "PO operations that succeeded", pos(4, 5, 4, 3), PCT1, desc="Last 7 days, all operation types."),
         counter("p1_po_vacuum", "ds_po_summary", "sum(vacuum_deleted_tb)", "SUM(`vacuum_deleted_tb`)",
-                "Data removed by PO VACUUM (TB)", pos(8, 5, 4, 3), INT, desc="Old files deleted in the last 7 days."),
+                "Data removed by PO VACUUM (TB)", pos(8, 5, 4, 3), TB, desc="Old files deleted in the last 7 days."),
         chart("p1_weekly", "area", "ds_weekly", "week_ending", [("tb", "TB")], "Storage by type, weekly (TB)",
               pos(0, 8, 6, 6), color={"field": "storage_type", "display": "Storage type", "mappings": STORAGE_COLORS},
               x_title="Last snapshot of the week", y_title="TB",
@@ -1035,7 +1040,7 @@ def build_dashboard(target):
                                                  "rewritten_tb", "largest_earlier_day_tb",
                                                  "times_largest_earlier_day"],
               "Large one-day PO clustering rewrites", pos(0, 15, 12, 6),
-              desc="Days PO clustering rewrote much more of a table than on any day in the 30 days before."),
+              desc="Days PO clustering rewrote much more of a table than on any day in the 30 days before, or none before."),
         table("p3_cluster", "ds_cluster_effort", ["table_full_name", "table_owner", "live_tb", "growth_tb_30d",
                                                   "clustered_tb_30d", "clustered_per_tb_growth"],
               "Tables where PO clustering rewrites far more than the table grows", pos(0, 21, 12, 7),
@@ -1086,62 +1091,33 @@ def build_dashboard(target):
     return {"datasets": datasets, "pages": pages, "uiSettings": {"theme": THEME, "applyModeEnabled": False}}
 
 
-def run_tests(target, only=None):
-    cfg = TARGETS[target]
-    if not cfg["profile"]:
-        sys.exit(f"Refusing to run queries for target '{target}'.")
-    results = []
-    for name, d in DATASETS.items():
-        if only and name not in only:
-            continue
-        sql = render(d["sql"], target)
-        t0 = time.time()
-        p = subprocess.run(["databricks", "experimental", "aitools", "tools", "query", "--output", "json",
-                            "--profile", cfg["profile"], "--warehouse", cfg["warehouse"], sql, "SELECT 1"],
-                           capture_output=True, text=True, cwd="/tmp")
-        wall = round(time.time() - t0, 1)
-        try:
-            r = json.loads(p.stdout)[0]
-            rows = r.get("rows") or []
-            results.append((name, r.get("state"), len(rows), r.get("elapsed_ms"),
-                            (r.get("error") or "")[:300], r.get("statement_id"), rows[:3], r.get("columns")))
-        except Exception:
-            results.append((name, "FAILED", None, wall * 1000, (p.stderr or p.stdout)[:400], None, [], None))
-    (ROOT / "tests").mkdir(exist_ok=True)
-    out = ROOT / "tests" / f"results_{target}.json"
-    out.write_text(json.dumps(results, indent=1, default=str))
-    for r in results:
-        print(f"{r[0]:<20} {r[1]:<10} rows={r[2]}  ms={r[3]}  {r[4]}")
-        for sample in (r[6] if len(r) > 6 else [])[:2]:
-            print("      ", str(sample)[:220])
-    return results
-
-
 def run_param_tests(target, only=None):
     """Run each dataset as the dashboard will, with :parameters bound to their defaults."""
     cfg = TARGETS[target]
     if not cfg["profile"]:
         sys.exit(f"Refusing to run queries for target '{target}'.")
-    base = ["databricks", "api", "--profile", cfg["profile"]]
+    base = ["databricks", "api"]
     for name, d in DATASETS.items():
         if only and name not in only:
             continue
         params = [{"name": k.lower(), "value": THRESHOLDS[k][0],
                    "type": "INT" if THRESHOLDS[k][1] == "INTEGER" else "DOUBLE"} for k in used_thresholds(d["sql"])]
+        t0 = time.time()
         body = {"statement": render(d["sql"], target, params=True), "warehouse_id": cfg["warehouse"],
                 "parameters": params, "wait_timeout": "50s", "on_wait_timeout": "CONTINUE",
                 "disposition": "INLINE", "format": "JSON_ARRAY"}
-        p = subprocess.run(base[:2] + ["post", "/api/2.0/sql/statements", "--profile", cfg["profile"],
-                                       "--json", json.dumps(body)], capture_output=True, text=True, cwd="/tmp")
+        p = subprocess.run(base + ["post", "/api/2.0/sql/statements", "--profile", cfg["profile"],
+                                       "--json", json.dumps(body)], capture_output=True, text=True, cwd=tempfile.gettempdir())
         r = json.loads(p.stdout or "{}")
         while r.get("status", {}).get("state") in ("PENDING", "RUNNING"):
             time.sleep(5)
-            p = subprocess.run(base[:2] + ["get", f"/api/2.0/sql/statements/{r['statement_id']}", "--profile",
-                                           cfg["profile"]], capture_output=True, text=True, cwd="/tmp")
+            p = subprocess.run(base + ["get", f"/api/2.0/sql/statements/{r['statement_id']}", "--profile",
+                                           cfg["profile"]], capture_output=True, text=True, cwd=tempfile.gettempdir())
             r = json.loads(p.stdout or "{}")
         st = r.get("status", {})
         rows = r.get("manifest", {}).get("total_row_count")
         print(f"{name:<20} {st.get('state', 'FAILED'):<10} rows={rows}  params={len(params)}  "
+              f"s={round(time.time() - t0, 1)}  "
               f"{(st.get('error') or {}).get('message', '')[:300] or (p.stderr or '')[:200]}")
 
 
@@ -1156,9 +1132,7 @@ if __name__ == "__main__":
         if not (arg("--profile") and arg("--warehouse")):
             sys.exit("--test and --test-params need --profile <cli profile> and --warehouse <warehouse id>.")
         TARGETS[target]["profile"], TARGETS[target]["warehouse"] = arg("--profile"), arg("--warehouse")
-    if "--test" in sys.argv:
-        run_tests(target, only)
-    if "--test-params" in sys.argv:
+    if "--test" in sys.argv or "--test-params" in sys.argv:
         run_param_tests(target, only)
     dash = build_dashboard(target)
     out = ROOT / "dashboards" / "storage_po.lvdash.json"

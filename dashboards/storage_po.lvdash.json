@@ -16,6 +16,8 @@
     "  CASE WHEN sum(count(t.total_bytes)) OVER () > 0\n",
     "       THEN round(sum(coalesce(t.total_bytes, t.active_bytes)) / 1e12, 3) END AS total_tb,\n",
     "  round(sum(CASE WHEN t.total_bytes IS NOT NULL THEN t.active_bytes END) / 1e12, 3) AS live_measured_tb,\n",
+    "  sum(CASE WHEN t.total_bytes IS NOT NULL THEN t.active_bytes END) AS live_measured_bytes,\n",
+    "  sum(CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END) AS overhead_bytes,\n",
     "  round(sum(CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END) / 1e12, 3) AS overhead_tb,\n",
     "  round(try_divide(sum(CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END),\n",
     "                   sum(CASE WHEN t.total_bytes IS NOT NULL THEN t.active_bytes END)), 3) AS overhead_vs_live,\n",
@@ -36,12 +38,12 @@
     {
      "displayName": "Overhead vs live",
      "description": "Overhead divided by live data, for tables with full storage metrics",
-     "expression": "SUM(`overhead_tb`) / SUM(`live_measured_tb`)"
+     "expression": "try_divide(SUM(`overhead_bytes`), SUM(`live_measured_bytes`))"
     },
     {
      "displayName": "Tables with full storage metrics",
      "description": "Share of tables with total, time travel and waiting on vacuum bytes",
-     "expression": "SUM(`tables_measured`) / SUM(`tables`)"
+     "expression": "try_divide(SUM(`tables_measured`), SUM(`tables`))"
     }
    ]
   },
@@ -69,7 +71,7 @@
     "  SELECT snapshot_date,\n",
     "    sum(active_bytes) AS a, sum(time_travel_bytes) AS tt, sum(vacuumable_bytes) AS v,\n",
     "    sum(CASE WHEN total_bytes - active_bytes - time_travel_bytes - vacuumable_bytes < 0 THEN 0 ELSE total_bytes - active_bytes - time_travel_bytes - vacuumable_bytes END) AS o,\n",
-    "    count(total_bytes) / count(*) AS full_share,\n",
+    "    try_divide(count(total_bytes), count(*)) AS full_share,\n",
     "    count(*) AS n, count(total_bytes) AS m\n",
     "  FROM system.storage.table_metrics_history\n",
     "  WHERE snapshot_date >= date_sub(current_date(), 91) AND snapshot_date < current_date()\n",
@@ -92,7 +94,7 @@
    "displayName": "PO activity, last 7 days",
    "queryLines": [
     "SELECT count(DISTINCT CASE WHEN operation_status = 'SUCCESSFUL' THEN table_id END) AS tables_maintained,\n",
-    "  count_if(operation_status = 'SUCCESSFUL') / count(*) AS success_share,\n",
+    "  try_divide(count_if(operation_status = 'SUCCESSFUL'), count(*)) AS success_share,\n",
     "  sum(CASE WHEN operation_type = 'VACUUM' AND operation_status = 'SUCCESSFUL'\n",
     "           THEN CAST(operation_metrics['amount_of_data_deleted_bytes'] AS DOUBLE) END) / 1e12 AS vacuum_deleted_tb\n",
     "FROM system.storage.predictive_optimization_operations_history\n",
@@ -130,7 +132,7 @@
     "    CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END AS overhead_bytes,\n",
     "    CASE WHEN t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes END AS other_bytes\n",
     "  FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
-    "  WHERE t.table_dropped_time IS NULL AND t.total_bytes IS NOT NULL\n",
+    "  WHERE t.table_dropped_time IS NULL AND t.total_bytes IS NOT NULL AND t.table_id NOT IN (SELECT table_id FROM system.storage.table_metrics_history WHERE clone_details.type = 'SHALLOW_CLONE' AND snapshot_date >= date_sub(current_date(), 120))\n",
     "    AND CASE WHEN t.total_bytes - t.active_bytes < 0 THEN 0 ELSE t.total_bytes - t.active_bytes END >= CAST(:review_min_tb AS DOUBLE) * 1e12\n",
     "),\n",
     "steady AS (\n",
@@ -173,7 +175,6 @@
     "  SELECT table_id,\n",
     "    sum(CASE WHEN operation_type = 'CLUSTERING' AND start_time >= date_sub(current_date(), 7)\n",
     "             THEN CAST(operation_metrics['amount_of_data_removed_bytes'] AS DOUBLE) END) AS po_cluster_removed_7d,\n",
-    "    max(CASE WHEN operation_type = 'VACUUM' THEN 1 ELSE 0 END) AS po_vacuumed_30d,\n",
     "    max(CASE WHEN operation_type = 'VACUUM' THEN start_time END) AS last_po_vacuum\n",
     "  FROM system.storage.predictive_optimization_operations_history\n",
     "  WHERE start_time >= date_sub(current_date(), 30) AND operation_status = 'SUCCESSFUL'\n",
@@ -193,7 +194,7 @@
     "  GROUP BY t.table_id\n",
     "),\n",
     "j AS (\n",
-    "  SELECT s.*, coalesce(p.po_vacuumed_30d, 0) AS po_vac, p.last_po_vacuum,\n",
+    "  SELECT s.*, p.last_po_vacuum,\n",
     "    (coalesce(c30.clustered_30d, 0) >= CAST(:cluster_min_tb AS DOUBLE) * 1e12 AND ((CASE WHEN CAST(s.table_creation_time AS DATE) > date_sub(l.d, 30) THEN s.active_bytes ELSE s.active_bytes - b30.active_bytes END > 0 AND coalesce(c30.clustered_30d, 0) >= CAST(:cluster_mult AS DOUBLE) * CASE WHEN CAST(s.table_creation_time AS DATE) > date_sub(l.d, 30) THEN s.active_bytes ELSE s.active_bytes - b30.active_bytes END) OR (CASE WHEN CAST(s.table_creation_time AS DATE) > date_sub(l.d, 30) THEN s.active_bytes ELSE s.active_bytes - b30.active_bytes END <= 0 AND coalesce(c30.clustered_30d, 0) >= s.active_bytes))) AS cluster_heavy,\n",
     "    least(coalesce(try_divide(p.po_cluster_removed_7d, s.time_travel_bytes), 0), 1) AS po_share,\n",
     "    coalesce(st.calc_readings, 0) >= 3 AND coalesce(st.min_other, 0) >= 20 * 1e12\n",
@@ -229,7 +230,7 @@
     "                     ELSE 'Turn PO on, or run VACUUM' END\n",
     "    WHEN 2 THEN 'Drop shallow clones you don\\'t need, then run VACUUM FULL'\n",
     "    WHEN 3 THEN concat('Run VACUUM FULL after ', CAST(date_add(CAST(last_clone_dropped AS DATE), 7) AS STRING),\n",
-    "                       ', when the dropped shallow clone can no longer be undropped (7 days by default)')\n",
+    "                       ', when the dropped shallow clone can no longer be undropped (7 days)')\n",
     "    WHEN 4 THEN 'Run VACUUM FULL, then check whether other storage drops'\n",
     "    WHEN 5 THEN 'Check how the job writes this table. Write only the changed data, for example MERGE with deletion vectors or replaceWhere, instead of replacing the whole table'\n",
     "    WHEN 6 THEN 'Check how the job writes this table, and that queries filter on the clustering keys'\n",
@@ -353,8 +354,8 @@
     "  CASE WHEN new_90d THEN 'Yes' ELSE 'No' END AS new_in_90d\n",
     "FROM g\n",
     "WHERE growth_30d > 0 OR growth_90d > 0\n",
-    "ORDER BY growth_30d DESC NULLS LAST\n",
-    "LIMIT 500\n"
+    "QUALIFY row_number() OVER (PARTITION BY catalog_name ORDER BY growth_30d DESC NULLS LAST) <= 500\n",
+    "ORDER BY growth_30d DESC NULLS LAST\n"
    ]
   },
   {
@@ -402,10 +403,12 @@
     "  coalesce(c.dropped_clones, 0) AS dropped_clones\n",
     "FROM system.storage.table_metrics_history t JOIN latest l ON t.snapshot_date = l.d\n",
     "LEFT JOIN clones c ON t.table_id = c.parent_id\n",
-    "WHERE t.table_dropped_time IS NULL\n",
+    "WHERE t.table_dropped_time IS NULL AND t.table_id NOT IN (SELECT table_id FROM system.storage.table_metrics_history WHERE clone_details.type = 'SHALLOW_CLONE' AND snapshot_date >= date_sub(current_date(), 120))\n",
     "  AND t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes >= 1 * 1e12\n",
-    "ORDER BY other_tb DESC\n",
-    "LIMIT 200\n"
+    "QUALIFY row_number() OVER (\n",
+    "  PARTITION BY t.catalog_name\n",
+    "  ORDER BY t.total_bytes - t.active_bytes - t.time_travel_bytes - t.vacuumable_bytes DESC) <= 200\n",
+    "ORDER BY other_tb DESC\n"
    ]
   },
   {
@@ -484,7 +487,7 @@
     "  GROUP BY t.table_id\n",
     "),\n",
     "cl AS (\n",
-    "  SELECT table_id, count(*) AS runs_30d, sum(coalesce(CAST(operation_metrics['amount_of_clustered_data_bytes'] AS DOUBLE), CAST(operation_metrics['amount_of_data_removed_bytes'] AS DOUBLE))) AS clustered_bytes\n",
+    "  SELECT table_id, sum(coalesce(CAST(operation_metrics['amount_of_clustered_data_bytes'] AS DOUBLE), CAST(operation_metrics['amount_of_data_removed_bytes'] AS DOUBLE))) AS clustered_bytes\n",
     "  FROM system.storage.predictive_optimization_operations_history\n",
     "  WHERE operation_type = 'CLUSTERING' AND operation_status = 'SUCCESSFUL'\n",
     "    AND start_time >= date_sub(current_date(), 30)\n",
@@ -586,7 +589,7 @@
     "  count(DISTINCT table_id) AS refresh_tables\n",
     "FROM system.storage.predictive_optimization_operations_history\n",
     "WHERE operation_type = 'ANALYZE' AND (CASE WHEN operation_status <> 'SUCCESSFUL' THEN 'Failed'\n",
-    "       WHEN operation_metrics['staleness_percentage_reduced'] = '100' THEN 'First collection'\n",
+    "       WHEN try_cast(operation_metrics['staleness_percentage_reduced'] AS DOUBLE) >= 100 THEN 'First collection'\n",
     "       ELSE 'Refresh' END) = 'Refresh'\n",
     "  AND start_time >= date_sub(date_trunc('WEEK', current_date()), 91)\n",
     "  AND start_time < date_trunc('WEEK', current_date())\n",
@@ -611,7 +614,7 @@
     "a AS (\n",
     "  SELECT table_id,\n",
     "    count_if((CASE WHEN operation_status <> 'SUCCESSFUL' THEN 'Failed'\n",
-    "       WHEN operation_metrics['staleness_percentage_reduced'] = '100' THEN 'First collection'\n",
+    "       WHEN try_cast(operation_metrics['staleness_percentage_reduced'] AS DOUBLE) >= 100 THEN 'First collection'\n",
     "       ELSE 'Refresh' END) = 'Refresh') AS refreshes,\n",
     "    max(CASE WHEN operation_status = 'SUCCESSFUL' THEN start_time END) AS last_success\n",
     "  FROM system.storage.predictive_optimization_operations_history\n",
@@ -693,10 +696,10 @@
     "  b.day AS rewrite_date,\n",
     "  round(b.rewritten / 1e12, 2) AS rewritten_tb,\n",
     "  round(e.largest_earlier_day / 1e12, 2) AS largest_earlier_day_tb,\n",
-    "  round(b.rewritten / e.largest_earlier_day, 0) AS times_largest_earlier_day\n",
-    "FROM big b JOIN earlier e ON b.table_id = e.table_id AND b.day = e.day\n",
+    "  round(try_divide(b.rewritten, e.largest_earlier_day), 0) AS times_largest_earlier_day\n",
+    "FROM big b LEFT JOIN earlier e ON b.table_id = e.table_id AND b.day = e.day\n",
     "JOIN live v ON b.table_id = v.table_id\n",
-    "WHERE e.largest_earlier_day > 0 AND b.rewritten >= 5 * e.largest_earlier_day\n",
+    "WHERE coalesce(e.largest_earlier_day, 0) = 0 OR b.rewritten >= 5 * e.largest_earlier_day\n",
     "ORDER BY b.day DESC, b.rewritten DESC\n"
    ]
   }
@@ -1014,7 +1017,7 @@
           "type": "number",
           "decimalPlaces": {
            "type": "max",
-           "places": 0
+           "places": 2
           }
          }
         }
@@ -1846,7 +1849,7 @@
       "name": "p2_rules",
       "multilineTextboxSpec": {
        "lines": [
-        "### How actions are picked\n\nEach table with at least \"Minimum overhead (TB)\" of overhead gets the first action that fits. Change the thresholds in quotes in the filter panel.\n\n1. Run VACUUM, or turn PO on. Waiting on vacuum is at least \"Vacuum backlog (TB)\", and PO is off or hasn't vacuumed the table in 7 days.\n2. Drop shallow clones you don't need, then run VACUUM FULL. The table has shallow clones and steady other storage. VACUUM keeps files that a shallow clone still uses.\n3. Run VACUUM FULL after the dropped clone can no longer be undropped. The table has steady other storage and the table's shallow clones were dropped in the last 30 days. Dropped tables can be undropped for 7 days by default, or up to 30 days if the catalog or schema is set longer.\n4. Run VACUUM FULL, then check whether other storage drops. The table has steady other storage and no shallow clones. VACUUM FULL also removes files in the table directory that the table doesn't reference.\n5. Check how the job writes this table. Time travel is at least 3 times live data, and less than 50% of it comes from PO clustering.\n6. Check how the job writes this table and the clustering keys. At least 50% of time travel comes from PO clustering, and PO clustering rewrote far more than the table grew, using the same test as the PO health page.\n7. Check the table's retention. Time travel is at least as large as live data. Databricks recommends keeping retention at 7 days or more.\n\nRules 5 to 7 also need at least \"Minimum overhead (TB)\" of time travel. The PO clustering share compares 7 days of PO clustering with time travel, so it assumes 7-day file retention and reads low on tables that keep files longer.\n\nEverything else is Monitor. Steady other storage means at least 20 TB and 25% of live data on every CALCULATED reading in the last 30 days, with at least 3 readings."
+        "### How actions are picked\n\nEach table with at least \"Minimum overhead (TB)\" of overhead gets the first action that fits. Change the thresholds in quotes in the filter panel.\n\n1. Run VACUUM, or turn PO on. Waiting on vacuum is at least \"Vacuum backlog (TB)\", and PO is off or hasn't vacuumed the table in 7 days.\n2. Drop shallow clones you don't need, then run VACUUM FULL. The table has shallow clones and steady other storage. VACUUM keeps files that a shallow clone still uses.\n3. Run VACUUM FULL after the dropped clone can no longer be undropped. The table has steady other storage and the table's shallow clones were dropped in the last 30 days. Dropped tables can be undropped for 7 days.\n4. Run VACUUM FULL, then check whether other storage drops. The table has steady other storage and no shallow clones. VACUUM FULL also removes files in the table directory that the table doesn't reference.\n5. Check how the job writes this table. Time travel is at least 3 times live data, and less than 50% of it comes from PO clustering.\n6. Check how the job writes this table and the clustering keys. At least 50% of time travel comes from PO clustering, and PO clustering rewrote far more than the table grew, using the same test as the PO health page.\n7. Check the table's retention. Time travel is at least as large as live data. Databricks recommends keeping retention at 7 days or more.\n\nRules 5 to 7 also need at least \"Minimum overhead (TB)\" of time travel. The PO clustering share compares 7 days of PO clustering with time travel, so it assumes 7-day file retention and reads low on tables that keep files longer.\n\nEverything else is Monitor. Steady other storage means at least 20 TB and 25% of live data on every CALCULATED reading in the last 30 days, with at least 3 readings."
        ]
       }
      },
@@ -2784,7 +2787,7 @@
        "frame": {
         "showTitle": true,
         "title": "Large one-day PO clustering rewrites",
-        "description": "Days PO clustering rewrote much more of a table than on any day in the 30 days before.",
+        "description": "Days PO clustering rewrote much more of a table than on any day in the 30 days before, or none before.",
         "showDescription": true
        }
       }
@@ -3059,7 +3062,7 @@
       "name": "p3_notes",
       "multilineTextboxSpec": {
        "lines": [
-        "### Notes\n\n- PO runs operations only on tables it expects to benefit, so a table can go days without one.\n- PO operations with no success since a failure lists each table and operation where the operation failed at least 7 days ago and hasn't run successfully on that table since. Other PO operations on the table can still run. Most failures clear on the next run, so they don't show here.\n- Large one-day PO clustering rewrites lists days in the last 30 days when PO clustering rewrote at least 5 TB on a table and at least 5 times the most it rewrote on any day in the 30 days before. Regular weekly rewrites, for example after a weekly MERGE, don't show. Use it to line up changes in query times with clustering activity.\n- A refresh collects statistics again after the table's data changes. A table's first PO ANALYZE isn't counted as a refresh.\n- PO ANALYZE on large tables lists tables with PO on and at least \"Large table for ANALYZE (TB)\" of live data. PO also collects statistics when data is written to a managed table, so a table with few PO ANALYZE runs can still have current statistics."
+        "### Notes\n\n- PO runs operations only on tables it expects to benefit, so a table can go days without one.\n- PO operations with no success since a failure lists each table and operation where the operation failed at least 7 days ago and hasn't run successfully on that table since. Other PO operations on the table can still run. Most failures clear on the next run, so they don't show here.\n- Large one-day PO clustering rewrites lists days in the last 30 days when PO clustering rewrote at least 5 TB on a table. It includes days at least 5 times the largest rewrite in the 30 days before, and days with no earlier clustering in that window. Earlier runs provide the baseline for recurring rewrites, such as a weekly MERGE. Use it to line up changes in query times with clustering activity.\n- A refresh collects statistics again after the table's data changes. A table's first PO ANALYZE isn't counted as a refresh.\n- PO ANALYZE on large tables lists tables with PO on and at least \"Large table for ANALYZE (TB)\" of live data. PO also collects statistics when data is written to a managed table, so a table with few PO ANALYZE runs can still have current statistics."
        ]
       }
      },
